@@ -95,7 +95,7 @@ export function mountOverview(container, context) {
     ["Return", "return"],
     ["Sharpe", "sharpe"],
     ["Calmar", "calmar"],
-    ["Daily Max Drawdown", "max-drawdown"],
+    ["Max Drawdown", "max-drawdown"],
     ["Longest Drawdown", "drawdown-duration"],
   ]);
 

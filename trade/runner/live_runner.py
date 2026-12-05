@@ -74,6 +74,7 @@ from trade.recording.execution_trace import (
 )
 from trade.notification.notify import Notify
 from trade.notification.backup_reminder import BackupReminder
+from trade.notification.ctrader_payout import CTraderPayoutReminder
 from trade.notification.telegram_notify import TelegramNotify
 from trade.notification.execution_failure import ExecutionFailureNotifications
 from trade.venue.live.binance_data_feed import BinanceDataFeed
@@ -152,12 +153,28 @@ class LiveVenueConfigCtrader(LiveVenueConfigBase, LiveVenueConfigHedge):
     """Live-only connection data. Secrets are deliberately omitted from repr."""
 
     trader_login: str
+    stage: str = field()
 
     profit_target: float
     max_loss: float
 
     def __post_init__(self) -> None:
+        if self.firm is None or (isinstance(self.firm, str) and not self.firm.strip()):
+            raise ValueError("cTrader firm is required")
         super().__post_init__()
+        if not isinstance(self.stage, str) or not self.stage.strip():
+            raise ValueError("cTrader stage must be a nonempty string")
+        stage = self.stage.strip()
+        if self.firm == Firm.FTMO:
+            allowed_stages = ("Demo", "challenge", "verification", "account")
+            normalized_stages = {value.casefold(): value for value in allowed_stages}
+            if stage.casefold() not in normalized_stages:
+                raise ValueError(
+                    f"cTrader FTMO stage must be one of {', '.join(allowed_stages)}; "
+                    f"got {self.stage!r}"
+                )
+            stage = normalized_stages[stage.casefold()]
+        object.__setattr__(self, "stage", stage)
         if isinstance(self.trader_login, bool) or not str(self.trader_login).isdigit() or int(self.trader_login) <= 0:
             raise ValueError("cTrader trader_login must be a positive integer")
         object.__setattr__(self, "trader_login", str(int(self.trader_login)))
@@ -179,6 +196,13 @@ SUPPORTED_VENUES = {
     "binance": LiveVenueConfigBase,
     "bitget": LiveVenueConfigBase,
 }
+
+
+def _manages_market_close(venue_config: LiveVenueConfigBase) -> bool:
+    return (
+        getattr(venue_config, "venue", None) == "ctrader"
+        and getattr(venue_config, "stage", None) == "account"
+    )
 
 
 @dataclass
@@ -228,6 +252,8 @@ class StrategyPipeline:
     start_time: str | None = None
     connection_sync_monotonic: float = 0.0
     notification_keys: set[str] = field(default_factory=set, repr=False)
+    last_market_close_check_ms: int = field(default=-1, init=False, repr=False)
+    market_close_exit_cycle_ms: int = field(default=-1, init=False, repr=False)
 
     PROFIT_TARGET_OVERSHOOT_MULTIPLIER: ClassVar[float] = 1.02
     ROUND_TRIP_COMMISSION_SIDES: ClassVar[float] = 2.0
@@ -330,12 +356,34 @@ class StrategyPipeline:
             return None, "entry_quantity_below_minimum"
         return normalized_quantity, None
 
+    def _market_close_entry_rejection(self) -> str | None:
+        if not _manages_market_close(self.spec.venue_config):
+            return None
+        required_seconds = (self.spec.strategy_config.fixed_hold_bars + 1) * self.interval_ms / 1000
+        try:
+            remaining_seconds = self.venue.seconds_until_market_close()
+        except Exception:
+            self.venue.logger.exception("cTrader trading calendar unavailable; entry blocked")
+            return "market_schedule_unavailable"
+        if remaining_seconds < required_seconds:
+            self.venue.logger.info(
+                "cTrader entry blocked before market close | remaining_seconds=%.3f required_seconds=%.3f",
+                remaining_seconds,
+                required_seconds,
+            )
+            return "market_close_window"
+        return None
+
     def _execute_intent(self, observation: Observation, intent: TradeIntent, *, expired=None):
         if not pipeline_can_trade(self) or (expired is not None and expired()):
             return None
         venue_name = str(getattr(self.spec.venue_config, "venue", "")).strip().casefold()
         if venue_name != "ctrader" or intent.action != ActionType.OPEN:
             return self.venue.execute_action(intent)
+
+        close_rejection = self._market_close_entry_rejection()
+        if close_rejection is not None:
+            return self._rejected_entry(intent, close_rejection)
 
         original_quantity = float(intent.order_qty)
         quantity, rejection_reason = self._ctrader_entry_quantity(
@@ -435,8 +483,6 @@ class StrategyPipeline:
         if quantity == 0:
             return self._rejected_entry(intent, "insufficient_margin_below_minimum")
 
-        if not pipeline_can_trade(self) or (expired is not None and expired()):
-            return None
         # Use the final quantity after loss, volume and margin limits.
         initial_equity = float(self.spec.broker_config.initial_equity)
         current_equity = float(observation.account.equity)
@@ -454,6 +500,11 @@ class StrategyPipeline:
                 self.spec.instance_id, intent.take_profit_pct, max_take_profit_pct, quantity,
             )
             intent.take_profit_pct = max_take_profit_pct
+        close_rejection = self._market_close_entry_rejection()
+        if close_rejection is not None:
+            return self._rejected_entry(intent, close_rejection)
+        if not pipeline_can_trade(self) or (expired is not None and expired()):
+            return None
         intent.order_qty = quantity
         report = self.venue.execute_action(intent)
         if isinstance(report, ExecutionReport) and quantity < original_quantity:
@@ -959,6 +1010,7 @@ class LiveRunner:
             BackupReminder(backup_reminder_credentials, self.output_dir, self.logger)
             if backup_reminder_credentials and self.output_dir else None
         )
+        self._payout_reminder: CTraderPayoutReminder | None = None
         self._daily_bitget = (
             DailyBitgetUpdate(config_path, self.output_dir, self.runner_id, self.logger)
             if config_path and self.output_dir and any(
@@ -1327,6 +1379,13 @@ class LiveRunner:
                 )
                 continue
 
+            if _manages_market_close(spec.venue_config):
+                hold_bars = getattr(spec.strategy_config, "fixed_hold_bars", None)
+                if type(hold_bars) is not int or hold_bars <= 0:
+                    raise ValueError(
+                        f"cTrader account-stage strategy {spec.instance_id} requires positive integer fixed_hold_bars"
+                    )
+
             strategy_logger = StrategyLoggerAdapter(
                 self.logger,
                 {
@@ -1508,6 +1567,8 @@ class LiveRunner:
             len(self.feed_groups),
         )
         for group in self.feed_groups:
+            if check_boundary_ms % group.interval_ms == 0:
+                self._submit_market_close_checks(group, check_boundary_ms - group.interval_ms)
             with group.lock:
                 last_processed_candle_open_time_ms = group.last_processed_candle_open_time_ms
                 last_received = group.last_received_candle_open_time_ms
@@ -1626,6 +1687,8 @@ class LiveRunner:
         self._initialized = True
         if self._monitoring_service is not None:
             self._monitoring_service.start()
+        self._payout_reminder = CTraderPayoutReminder(self.strategy_pipelines, self.output_dir, self.logger)
+        self._payout_reminder.start()
         self.logger.info(
             "WebSocket feeds started | data_check_timer_interval_ms=%d delay_ms=%d",
             self._data_check_timer_interval_ms,
@@ -1639,6 +1702,7 @@ class LiveRunner:
         with group.lock:
             previous = group.last_received_candle_open_time_ms
             group.last_received_candle_open_time_ms = max(previous or open_time_ms, open_time_ms)
+        self._submit_market_close_checks(group, open_time_ms)
         self._events.put(RunnerEvent(
             RunnerEventType.CLOSED_CANDLE, group, open_time_ms, received,
         ))
@@ -1709,6 +1773,58 @@ class LiveRunner:
             return (venue, "terminal")
         account = spec.venue_config.trader_login if venue == "ctrader" else spec.account_id
         return venue, str(account)
+
+    def _submit_market_close_checks(self, group: FeedGroup, cycle_ms: int) -> None:
+        for pipeline in group.pipelines:
+            if not _manages_market_close(pipeline.spec.venue_config):
+                continue
+            try:
+                self._account_execution.submit(
+                    self._execution_account(pipeline),
+                    lambda target=pipeline: self._check_market_close(target, cycle_ms),
+                )
+            except (queue.Full, RuntimeError):
+                if not self._closed:
+                    self.logger.exception(
+                        "cTrader market-close check could not be queued | instance_id=%s",
+                        pipeline.spec.instance_id,
+                    )
+
+    def _check_market_close(self, pipeline: StrategyPipeline, cycle_ms: int) -> None:
+        if self._closed or cycle_ms <= pipeline.last_market_close_check_ms:
+            return
+        connection = pipeline_connection(pipeline)
+        if connection is not None and not connection.accepts_market():
+            self.logger.warning(
+                "cTrader market-close check skipped while disconnected | instance_id=%s",
+                pipeline.spec.instance_id,
+            )
+            return
+        try:
+            remaining_seconds = pipeline.venue.seconds_until_market_close()
+            pipeline.last_market_close_check_ms = cycle_ms
+            if not 0 < remaining_seconds <= pipeline.interval_ms / 1000:
+                return
+            pipeline.market_close_exit_cycle_ms = cycle_ms
+            report = pipeline.venue.execute_action(
+                TradeIntent(ActionType.CLOSE, reason="market_close_window"),
+            )
+            self._record_execution(pipeline, report)
+            if isinstance(report, ExecutionReport):
+                self.logger.info(
+                    "cTrader market-close exit | instance_id=%s remaining_seconds=%.3f status=%s",
+                    pipeline.spec.instance_id, remaining_seconds, report.status,
+                )
+        except Exception as exc:
+            self.logger.exception(
+                "cTrader market-close check or exit failed | instance_id=%s",
+                pipeline.spec.instance_id,
+            )
+            self._failure_notifications.notify(
+                pipeline, execution_id=f"market-close-{cycle_ms}", status="failed",
+                order_role="exit",
+                reason=f"Market-close check or exit raised {self._failure_notifications.exception_reason(exc)}",
+            )
 
     def _submit_strategy(self, pipeline, market, prediction, candle_at, received_monotonic):
         received = time.monotonic() if received_monotonic is None else received_monotonic
@@ -1842,6 +1958,11 @@ class LiveRunner:
         candle_open_time_utc: datetime,
         received_monotonic: float | None = None,
     ) -> TradeIntent | None:
+        if (
+            _manages_market_close(pipeline.spec.venue_config)
+            and int(candle_open_time_utc.timestamp() * 1000) == pipeline.market_close_exit_cycle_ms
+        ):
+            return None
         with StageTiming(self.logger, "dispatch", pipeline.spec.instance_id, candle_open_time_utc) as timing:
             timing.outcome = "skipped"
             receipt = time.monotonic() if received_monotonic is None else received_monotonic
@@ -2270,6 +2391,9 @@ class LiveRunner:
         reminder = getattr(self, "_backup_reminder", None)
         if reminder is not None:
             reminder.close()
+        payout_reminder = getattr(self, "_payout_reminder", None)
+        if payout_reminder is not None:
+            payout_reminder.close()
         daily_bitget = getattr(self, "_daily_bitget", None)
         if daily_bitget is not None:
             daily_bitget.close()

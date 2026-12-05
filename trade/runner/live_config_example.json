@@ -29,6 +29,7 @@
                 "path": "../exchange/ctrader/account/keys/main",
                 "trader_login": "12345678",
                 "firm":"the5ers",
+                "stage": "challenge",
                 "login":"531400400",
                 "password":"REPLACE_WITH_PASSWORD",
                 "profit_target": 0.1,

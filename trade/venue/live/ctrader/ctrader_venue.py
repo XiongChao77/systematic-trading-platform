@@ -33,6 +33,7 @@ from trade.core.execution import (
 )
 from trade.core.protocol import AccountView, Firm, OrderType, PositionDir, PositionView
 from trade.core.venue_base import VenueBase
+from trade.venue.live.ctrader.trading_schedule import seconds_until_close
 from twisted.application.internet import ClientService
 from ctrader_open_api import Client, EndPoints, Protobuf, TcpProtocol
 from ctrader_open_api.messages import (
@@ -1413,6 +1414,15 @@ class CTraderVenue(VenueBase, AccountDashboard):
                     f"trader_login: expected {self.trader_login}, "
                     f"got {response_trader_login}"
                 )
+        registration_ms = int(getattr(trader, "registrationTimestamp", 0) or 0)
+        self.account_registered_at_utc = None
+        if registration_ms > 0:
+            try:
+                registered_at = datetime.fromtimestamp(registration_ms / 1000, tz=timezone.utc)
+                if registered_at <= datetime.now(timezone.utc):
+                    self.account_registered_at_utc = registered_at
+            except (OSError, OverflowError, ValueError):
+                pass
         self._limited_risk = bool(getattr(trader, "isLimitedRisk", False))
         self._margin_according_to_gsl = self._limited_risk and (
             int(getattr(trader, "limitedRiskMarginCalculationStrategy", 0))
@@ -1452,14 +1462,9 @@ class CTraderVenue(VenueBase, AccountDashboard):
         )
         self.symbol_id = int(light_symbol.symbolId)
 
-        details = self.api.request(
-            "ProtoOASymbolByIdReq",
-            ctidTraderAccountId=self.account_id,
-            symbolId=[self.symbol_id],
-        )
-        if not details.symbol:
-            raise RuntimeError(f"cTrader returned no details for symbol {self.symbol}")
-        symbol_info = details.symbol[0]
+        symbol_info = self._load_symbol_details()
+        self._schedule_symbol = symbol_info
+        self._schedule_loaded_at = time.monotonic()
         self.volume_min = max(1, int(getattr(symbol_info, "minVolume", 0) or 1))
         self.volume_step = max(1, int(getattr(symbol_info, "stepVolume", 0) or 1))
         self.volume_max = int(getattr(symbol_info, "maxVolume", 0) or 0)
@@ -1477,6 +1482,22 @@ class CTraderVenue(VenueBase, AccountDashboard):
             self.symbol_id,
             self.label,
         )
+
+    def _load_symbol_details(self):
+        details = self.api.request(
+            "ProtoOASymbolByIdReq",
+            ctidTraderAccountId=self.account_id,
+            symbolId=[self.symbol_id],
+        )
+        if not details.symbol:
+            raise RuntimeError(f"cTrader returned no details for symbol {self.symbol}")
+        return details.symbol[0]
+
+    def seconds_until_market_close(self) -> float:
+        if time.monotonic() - self._schedule_loaded_at >= 60:
+            self._schedule_symbol = self._load_symbol_details()
+            self._schedule_loaded_at = time.monotonic()
+        return seconds_until_close(self._schedule_symbol, datetime.now(timezone.utc))
 
     @staticmethod
     def _money(value: int, digits: int) -> float:
@@ -1603,6 +1624,15 @@ class CTraderVenue(VenueBase, AccountDashboard):
             equity=equity,
             used_margin=self._dashboard_used_margin(trader),
         )
+
+    def get_realized_account_balance(self) -> float:
+        trader = self.api.request(
+            "ProtoOATraderReq", ctidTraderAccountId=self.account_id,
+        ).trader
+        balance = self._money(trader.balance, getattr(trader, "moneyDigits", 0))
+        if not math.isfinite(balance) or balance < 0:
+            raise RuntimeError("cTrader returned invalid account balance")
+        return balance
 
     def _dashboard_used_margin(self, trader) -> float | None:
         """Aggregate account margin per symbol using the broker's hedge rule."""
