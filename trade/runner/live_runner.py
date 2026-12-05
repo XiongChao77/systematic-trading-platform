@@ -80,8 +80,12 @@ from trade.notification.execution_failure import ExecutionFailureNotifications
 from trade.venue.live.binance_data_feed import BinanceDataFeed
 from trade.core.venue_base import VenueBase
 from trade.core.strategy_base import StrategyBase
-from trade.venue.live.ctrader.ctrader_venue import CTraderOpenApiConnection
-from trade.venue.live.ctrader.ctrader_venue import CTraderVenue
+from trade.venue.live.ctrader.ctrader_venue import (
+    CTraderConnectionUnavailable,
+    CTraderOpenApiConnection,
+    CTraderRequestError,
+    CTraderVenue,
+)
 
 SUPPORTED_BINANCE_DATA_SOURCES = {
     "binance",
@@ -252,7 +256,8 @@ class StrategyPipeline:
     start_time: str | None = None
     connection_sync_monotonic: float = 0.0
     notification_keys: set[str] = field(default_factory=set, repr=False)
-    last_market_close_check_ms: int = field(default=-1, init=False, repr=False)
+    market_close_check_cycle_ms: int = field(default=-1, init=False, repr=False)
+    market_close_retry: threading.Timer | None = field(default=None, init=False, repr=False)
     market_close_exit_cycle_ms: int = field(default=-1, init=False, repr=False)
 
     PROFIT_TARGET_OVERSHOOT_MULTIPLIER: ClassVar[float] = 1.02
@@ -1011,8 +1016,13 @@ class LiveRunner:
             if backup_reminder_credentials and self.output_dir else None
         )
         self._payout_reminder: CTraderPayoutReminder | None = None
+        self._market_schedule_stop = threading.Event()
+        self._market_schedule_thread: threading.Thread | None = None
         self._daily_bitget = (
-            DailyBitgetUpdate(config_path, self.output_dir, self.runner_id, self.logger)
+            DailyBitgetUpdate(
+                config_path, self.output_dir, self.runner_id, self.logger,
+                is_idle=self._trading_is_idle,
+            )
             if config_path and self.output_dir and any(
                 spec.enable and spec.run_live and spec.venue_config.venue == "bitget"
                 for spec in specs
@@ -1341,15 +1351,18 @@ class LiveRunner:
         cls,
         spec: LiveStrategySpec,
         venue: VenueBase,
-    ) -> None:
+    ) -> float | None:
         venue_name = str(getattr(spec.venue_config, "venue", "")).strip().casefold()
         if venue_name != "ctrader":
-            return
+            return None
 
         initial_equity = float(spec.broker_config.initial_equity)
         if not math.isfinite(initial_equity) or initial_equity <= 0:
             raise ValueError("cTrader broker_config.initial_equity must be positive and finite")
-        actual_balance = float(venue.get_dashboard_balance().balance)
+        actual_balance = (
+            venue.startup_balance if isinstance(venue, CTraderVenue)
+            else float(venue.get_dashboard_balance().balance)
+        )
         if not math.isfinite(actual_balance) or actual_balance <= 0:
             raise RuntimeError("cTrader returned an invalid account balance")
 
@@ -1363,6 +1376,7 @@ class LiveRunner:
                 f"actual_balance={actual_balance:g}, "
                 f"allowed_range=[{lower_balance:g}, {upper_balance:g}]"
             )
+        return actual_balance
 
     def _build(self, specs: list[LiveStrategySpec]) -> None:
         active_ids = [spec.instance_id for spec in specs if spec.run_live]
@@ -1429,7 +1443,7 @@ class LiveRunner:
                     actual_account = str(venue.get_execution_account_id())
                     if actual_account != spec.account_id:
                         raise ValueError(f"Configured account does not match venue for {spec.instance_id}")
-                self._validate_ctrader_initial_balance(spec, venue)
+                startup_balance = self._validate_ctrader_initial_balance(spec, venue)
                 notifier = self._notify_factory(spec, strategy_logger)
                 strategy = self._create_strategy(spec, venue)
                 strategy.logger = strategy_logger
@@ -1462,6 +1476,7 @@ class LiveRunner:
                 runner_id=self.runner_id,
                 enable=spec.enable,
                 notifier=notifier,
+                initial_balance=startup_balance,
             )
             self.strategy_pipelines.append(pipeline)
             feed_pipelines.append(pipeline)
@@ -1679,12 +1694,26 @@ class LiveRunner:
                 self.strategy_pipelines,
             )
 
+        ctrader_venues = {}
+        for pipeline in self.strategy_pipelines:
+            venue = pipeline.venue
+            if isinstance(venue, CTraderVenue):
+                key = (venue.api, venue.account_id, venue.symbol_id)
+                owner = ctrader_venues.setdefault(key, venue)
+                venue.market_calendar = owner.market_calendar
+
         for group in self.feed_groups:
             group.feed.start(
                 lambda open_time_ms, target=group: self._receive_closed_candle(target, open_time_ms)
             )
         self._start_data_check_timer()
         self._initialized = True
+        if ctrader_venues:
+            self._market_schedule_thread = threading.Thread(
+                target=self._maintain_ctrader_schedules, args=(list(ctrader_venues.values()),),
+                name="ctrader-market-schedules", daemon=True,
+            )
+            self._market_schedule_thread.start()
         if self._monitoring_service is not None:
             self._monitoring_service.start()
         self._payout_reminder = CTraderPayoutReminder(self.strategy_pipelines, self.output_dir, self.logger)
@@ -1778,53 +1807,83 @@ class LiveRunner:
         for pipeline in group.pipelines:
             if not _manages_market_close(pipeline.spec.venue_config):
                 continue
+            self._queue_market_close_check(pipeline, cycle_ms)
+
+    def _queue_market_close_check(self, pipeline, cycle_ms, deadline=None):
+        while not self._closed:
             try:
                 self._account_execution.submit(
                     self._execution_account(pipeline),
-                    lambda target=pipeline: self._check_market_close(target, cycle_ms),
+                    lambda: self._check_market_close(pipeline, cycle_ms, deadline),
                 )
-            except (queue.Full, RuntimeError):
-                if not self._closed:
-                    self.logger.exception(
-                        "cTrader market-close check could not be queued | instance_id=%s",
-                        pipeline.spec.instance_id,
-                    )
-
-    def _check_market_close(self, pipeline: StrategyPipeline, cycle_ms: int) -> None:
-        if self._closed or cycle_ms <= pipeline.last_market_close_check_ms:
-            return
-        connection = pipeline_connection(pipeline)
-        if connection is not None and not connection.accepts_market():
-            self.logger.warning(
-                "cTrader market-close check skipped while disconnected | instance_id=%s",
-                pipeline.spec.instance_id,
-            )
-            return
-        try:
-            remaining_seconds = pipeline.venue.seconds_until_market_close()
-            pipeline.last_market_close_check_ms = cycle_ms
-            if not 0 < remaining_seconds <= pipeline.interval_ms / 1000:
                 return
+            except (queue.Full, RuntimeError):
+                if self._closed:
+                    return
+                self.logger.exception(
+                    "cTrader market-close check could not be queued | instance_id=%s",
+                    pipeline.spec.instance_id,
+                )
+                if deadline is None or self._market_schedule_stop.wait(1):
+                    return
+
+    def _check_market_close(self, pipeline: StrategyPipeline, cycle_ms: int, deadline=None) -> None:
+        if self._closed or cycle_ms < pipeline.market_close_check_cycle_ms:
+            return
+        confirming_exit = pipeline.market_close_exit_cycle_ms == pipeline.market_close_check_cycle_ms
+        if deadline is None:
+            if cycle_ms == pipeline.market_close_check_cycle_ms:
+                return
+            confirming_exit = confirming_exit and pipeline.market_close_retry is not None
+            if pipeline.market_close_retry is not None:
+                pipeline.market_close_retry.cancel()
+            pipeline.market_close_check_cycle_ms = cycle_ms
+            deadline = time.monotonic() + pipeline.interval_ms / 1000
+        pipeline.market_close_retry = None
+
+        try:
+            if time.monotonic() >= deadline:
+                raise TimeoutError("Market-close check expired before a flat position was confirmed")
+            remaining_seconds = pipeline.venue.seconds_until_market_close()
+            if not 0 < remaining_seconds <= pipeline.interval_ms / 1000:
+                if confirming_exit:
+                    deadline = time.monotonic()
+                    raise RuntimeError("Market-close window ended before a flat position was confirmed")
+                return
+            deadline = min(deadline, time.monotonic() + remaining_seconds)
             pipeline.market_close_exit_cycle_ms = cycle_ms
-            report = pipeline.venue.execute_action(
-                TradeIntent(ActionType.CLOSE, reason="market_close_window"),
+            flat, report = pipeline.venue.close_before_market_shutdown(
+                TradeIntent(ActionType.CLOSE, reason="market_close_window"), deadline,
             )
+            if flat:
+                return
             self._record_execution(pipeline, report)
-            if isinstance(report, ExecutionReport):
+            if report is not None:
                 self.logger.info(
                     "cTrader market-close exit | instance_id=%s remaining_seconds=%.3f status=%s",
                     pipeline.spec.instance_id, remaining_seconds, report.status,
                 )
+            if time.monotonic() >= deadline:
+                raise TimeoutError("Market-close window expired with an unconfirmed exit")
         except Exception as exc:
             self.logger.exception(
-                "cTrader market-close check or exit failed | instance_id=%s",
-                pipeline.spec.instance_id,
+                "cTrader market-close check or exit failed | instance_id=%s", pipeline.spec.instance_id,
             )
             self._failure_notifications.notify(
                 pipeline, execution_id=f"market-close-{cycle_ms}", status="failed",
                 order_role="exit",
                 reason=f"Market-close check or exit raised {self._failure_notifications.exception_reason(exc)}",
             )
+        if self._closed:
+            return
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return
+        delay = min(5.0, remaining, max(0.25, remaining / 2))
+        timer = threading.Timer(delay, self._queue_market_close_check, args=(pipeline, cycle_ms, deadline))
+        timer.daemon = True
+        pipeline.market_close_retry = timer
+        timer.start()
 
     def _submit_strategy(self, pipeline, market, prediction, candle_at, received_monotonic):
         received = time.monotonic() if received_monotonic is None else received_monotonic
@@ -1892,6 +1951,36 @@ class LiveRunner:
     def wait_for_execution(self):
         """Wait for submitted strategy tasks without changing their order."""
         self._account_execution.wait()
+
+    def _trading_is_idle(self) -> bool:
+        if self._closed or not self._events.empty() or not self._calculation_lock.acquire(blocking=False):
+            return False
+        try:
+            return self._events.empty() and self._account_execution.is_idle()
+        finally:
+            self._calculation_lock.release()
+
+    def _maintain_ctrader_schedules(self, venues: list[CTraderVenue]) -> None:
+        stop = self._market_schedule_stop
+        while not stop.is_set():
+            if not self._trading_is_idle():
+                stop.wait(1)
+                continue
+            for venue in venues:
+                if stop.is_set() or not self._trading_is_idle():
+                    break
+                if not venue.api.trading_ready or venue.market_is_scheduled_closed():
+                    continue
+                try:
+                    venue.refresh_market_schedule()
+                except CTraderConnectionUnavailable:
+                    continue
+                except CTraderRequestError as exc:
+                    if exc.error_code != "CANT_ROUTE_REQUEST":
+                        self.logger.exception("cTrader market calendar refresh failed | symbol=%s", venue.symbol)
+                except Exception:
+                    self.logger.exception("cTrader market calendar refresh failed | symbol=%s", venue.symbol)
+            stop.wait(60)
 
     def _send_warning(self, pipeline: StrategyPipeline, message: str, category: str) -> None:
         try:
@@ -2388,6 +2477,10 @@ class LiveRunner:
         if self._closed:
             return
         self._closed = True
+        market_schedule_thread = getattr(self, "_market_schedule_thread", None)
+        if market_schedule_thread is not None:
+            self._market_schedule_stop.set()
+            market_schedule_thread.join()
         reminder = getattr(self, "_backup_reminder", None)
         if reminder is not None:
             reminder.close()
@@ -2403,6 +2496,9 @@ class LiveRunner:
         # Finish calculations and active orders before closing shared resources.
         with self._calculation_lock:
             self._account_execution.close()
+            for pipeline in self.strategy_pipelines:
+                if pipeline.market_close_retry is not None:
+                    pipeline.market_close_retry.cancel()
         if getattr(self, "_monitoring_service", None) is not None:
             try:
                 self._monitoring_service.stop()

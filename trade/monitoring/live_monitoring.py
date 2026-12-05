@@ -17,6 +17,7 @@ from typing import Any, Mapping, Optional
 import requests
 
 from data_process import common
+from trade.monitoring import LIVE_DISPLAY_VENUES
 from trade.runner.connection_state import pipeline_connection
 from trade.core.dashboard_base import AccountDashboard
 from trade.core.dashboard_reads import DashboardReads
@@ -74,6 +75,11 @@ class LiveStateRegistry:
         self._timing_reads = DashboardReads(max_age_seconds=0)
         self._snapshot_reads = DashboardReads(max_age_seconds=0)
         self._overview_until = 0.0
+        self._crypto_overview_until = 0.0
+        self._crypto_instances = {
+            identity for identity, pipeline in self._pipelines.items()
+            if pipeline.spec.venue_config.venue.casefold() in LIVE_DISPLAY_VENUES
+        }
         self._detail_until = {}
         self._collection_wake = {identity: threading.Event() for identity in self._pipelines}
 
@@ -155,28 +161,30 @@ class LiveStateRegistry:
     def update_demand(self, demand) -> None:
         now = time.monotonic()
         with self._lock:
-            def scope(identity):
-                return ("detail" if self._detail_until.get(identity, 0) > now else
-                        "overview" if self._overview_until > now else None)
-            previous = {identity: scope(identity) for identity in self._pipelines}
+            previous = {identity: self._collection_scope(identity, now) for identity in self._pipelines}
             self._overview_until = now + max(0.0, min(10.0, float(demand.get("overview_seconds", 0))))
+            self._crypto_overview_until = now + max(0.0, min(10.0, float(demand.get("crypto_overview_seconds", 0))))
             self._detail_until = {
                 identity: now + max(0.0, min(10.0, float(seconds)))
                 for identity, seconds in demand.get("detail_seconds", {}).items()
                 if identity in self._pipelines
             }
             for identity, wake in self._collection_wake.items():
-                if scope(identity) != previous[identity]:
+                if self._collection_scope(identity, now) != previous[identity]:
                     wake.set()
 
-    def collection_scope(self, instance_id):
-        now = time.monotonic()
-        with self._lock:
-            if self._detail_until.get(instance_id, 0) > now:
-                return "detail"
-            if self._overview_until > now:
-                return "overview"
+    def _collection_scope(self, instance_id, now):
+        if self._detail_until.get(instance_id, 0) > now:
+            return "detail"
+        if self._overview_until > now or (
+            instance_id in self._crypto_instances and self._crypto_overview_until > now
+        ):
+            return "overview"
         return None
+
+    def collection_scope(self, instance_id):
+        with self._lock:
+            return self._collection_scope(instance_id, time.monotonic())
 
     def start_collection(self, interval_seconds: float, logger: logging.Logger) -> None:
         if self._collectors:

@@ -1,10 +1,29 @@
 """Translate a cTrader symbol's trading calendar into UTC boundaries."""
 
 from datetime import date, datetime, time, timedelta, timezone
+from threading import Lock
+from time import monotonic
 from zoneinfo import ZoneInfo
 
 
 WEEK_SECONDS = 7 * 86400
+
+
+class MarketCalendar:
+    def __init__(self, symbol):
+        self._snapshot = (monotonic(), symbol)
+        self._lock = Lock()
+
+    def refresh(self, load, *, max_age):
+        if monotonic() - self._snapshot[0] < max_age:
+            return
+        with self._lock:
+            if monotonic() - self._snapshot[0] >= max_age:
+                symbol = load()
+                self._snapshot = (monotonic(), symbol)
+
+    def seconds_remaining(self):
+        return seconds_until_close(self._snapshot[1], datetime.now(timezone.utc))
 
 
 def seconds_until_close(symbol, now: datetime) -> float:

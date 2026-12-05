@@ -56,6 +56,10 @@ class AccountExecution:
         for pending, _ in workers:
             pending.join()
 
+    def is_idle(self) -> bool:
+        with self._lock:
+            return all(not pending.unfinished_tasks for pending, _ in self._workers.values())
+
     def close(self):
         """Cancel queued tasks and finish active tasks before releasing venues."""
         with self._lock:

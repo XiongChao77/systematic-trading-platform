@@ -8,82 +8,23 @@ from contextlib import closing
 from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
 import json
-import logging
-from math import isfinite, sqrt
 import os
 from pathlib import Path
 import sqlite3
-from statistics import mean, stdev
 import subprocess
 import sys
-from tempfile import NamedTemporaryFile
 import threading
 
 import requests
 
 from trade.recording.archive_bitget import BitgetHistory, configured_accounts, connect, sync_archive
-from trade.recording.report_bitget import bill_checkpoints, complete_bill_dates, report
+from trade.recording.bitget_portfolio_details import publish_portfolio_details
 from trade.recording.strategy_curves import publish_strategy_curves
 
 ZONE = timezone.utc
 CAPTURE_WINDOW = timedelta(minutes=1)
 DAY = timedelta(days=1)
-REPORT_NAME = "equity_overview.json"
 STRATEGY_START = date(2026, 9, 7)
-
-
-def performance(valuations):
-    if not valuations:
-        return [], None
-
-    first, last = valuations[0], valuations[-1]
-    start, end = date.fromisoformat(first["date"]), date.fromisoformat(last["date"])
-    days = (end - start).days
-    rows = []
-    returns = []
-    peak, peak_day = first["value"], start
-    previous = None
-    longest = None
-    for valuation in valuations:
-        day = date.fromisoformat(valuation["date"])
-        value = valuation["value"]
-        if previous is not None and previous > 0:
-            returns.append(value / previous - 1)
-        previous = value
-
-        recovered = value >= peak
-        if value < peak or (rows and rows[-1]["drawdown"] < 0):
-            duration = (day - peak_day).days
-            if longest is None or duration >= longest["days"]:
-                longest = {
-                    "peak_date": str(peak_day), "end_date": str(day),
-                    "days": duration, "recovered": recovered,
-                }
-        if recovered:
-            peak, peak_day = value, day
-        rows.append({**valuation, "drawdown": value / peak - 1 if peak else 0.0})
-
-    total_return = annual_return = None
-    if days and first["value"] > 0:
-        growth = last["value"] / first["value"]
-        total_return = growth - 1
-        if growth >= 0:
-            try:
-                annual_return = growth ** (365 / days) - 1
-            except OverflowError:
-                pass
-    drawdown = -min(row["drawdown"] for row in rows)
-    volatility = stdev(returns) if len(returns) == days == len(rows) - 1 and days > 1 else 0
-    calmar = annual_return / drawdown if drawdown and annual_return is not None else None
-    return rows, {
-        "start": str(start), "end": str(end), "days": days,
-        "missing_days": days + 1 - len(rows),
-        "total_return": total_return, "annualized_return": annual_return,
-        "sharpe_zero_risk_free": mean(returns) * sqrt(365) / volatility if volatility else None,
-        "daily_max_drawdown": drawdown,
-        "calmar": calmar if calmar is not None and isfinite(calmar) else None,
-        "longest_drawdown": longest,
-    }
 
 
 def fetch_equity(directory):
@@ -114,31 +55,11 @@ def capture_equity(accounts, boundary):
     }
 
 
-def reconstruct_balances(db, accounts, end):
-    """Rebuild complete UTC closes within the archived bill coverage."""
-    if end < STRATEGY_START or not db.execute(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='checkpoints'"
-    ).fetchone():
-        return []
-
-    try:
-        first, last = complete_bill_dates(bill_checkpoints(db, accounts), ZONE)
-        start, end = max(first, STRATEGY_START), min(last, end)
-        if start > end:
-            return []
-        rows, _ = report(db, accounts, ZONE, start, end)
-    except (ValueError, sqlite3.Error) as exc:
-        logging.getLogger(__name__).warning("Cannot reconstruct UTC portfolio balances: %s", exc)
-        return []
-    return [{"date": str(day), "value": float(balance)} for day, balance, *_ in rows]
-
-
-def publish(directory, accounts, day, runner_id):
+def daily_equity_snapshots(directory, accounts, day):
     directory.mkdir(parents=True, exist_ok=True)
     boundary = datetime.combine(day, time.min, ZONE)
     settled_day = day - DAY
     account_set = json.dumps(sorted(accounts))
-    capture_error = None
 
     with closing(connect(directory / "history.sqlite3")) as db:
         db.execute("""CREATE TABLE IF NOT EXISTS utc_daily_equity (
@@ -151,16 +72,12 @@ def publish(directory, accounts, day, runner_id):
         ).fetchone()
         in_capture_window = boundary <= datetime.now(ZONE) < boundary + CAPTURE_WINDOW
         if not existing and settled_day >= STRATEGY_START and in_capture_window:
-            try:
-                snapshot = capture_equity(accounts, boundary)
-            except Exception as exc:
-                capture_error = exc
-            else:
-                with db:
-                    db.execute(
-                        "INSERT OR IGNORE INTO utc_daily_equity VALUES (?, ?, ?)",
-                        (account_set, str(settled_day), json.dumps(snapshot, allow_nan=False)),
-                    )
+            snapshot = capture_equity(accounts, boundary)
+            with db:
+                db.execute(
+                    "INSERT OR IGNORE INTO utc_daily_equity VALUES (?, ?, ?)",
+                    (account_set, str(settled_day), json.dumps(snapshot, allow_nan=False)),
+                )
         db.execute("BEGIN")
         snapshots = [
             {"date": observed_day, **json.loads(payload)}
@@ -171,42 +88,23 @@ def publish(directory, accounts, day, runner_id):
             )
         ]
 
-        history_end = date.fromisoformat(snapshots[0]["date"]) - DAY if snapshots else settled_day
-        history = reconstruct_balances(db, list(accounts), history_end)
-
-    valuations = history + [{"date": row["date"], "value": row["equity"]} for row in snapshots]
-    rows, metrics = performance(valuations)
-    payload = {
-        "runner_id": runner_id, "updated_at": datetime.now(ZONE).isoformat(),
-        "account_ids": sorted(accounts), "strategy_start": str(STRATEGY_START),
-        "metrics": metrics, "funds_series": rows,
-        "equity_series": [{key: row[key] for key in ("date", "valuation_at", "as_of", "equity")}
-                          for row in snapshots],
-    }
-    with NamedTemporaryFile(mode="w", encoding="utf-8", dir=directory, delete=False) as handle:
-        temp = Path(handle.name)
-        try:
-            json.dump(payload, handle, allow_nan=False)
-            handle.close()
-            temp.replace(directory / REPORT_NAME)
-        finally:
-            temp.unlink(missing_ok=True)
-    if capture_error is not None:
-        raise capture_error
     return snapshots
 
 
 class DailyBitgetUpdate:
-    def __init__(self, config, output, runner_id, logger):
+    def __init__(self, config, output, runner_id, logger, *, is_idle):
         self.config = config
         self.output = Path(output)
         self.runner_id = runner_id
         self.logger = logger
+        self.is_idle = is_idle
         self.stop = threading.Event()
         self.refresh = threading.Event()
+        self.details_changed = threading.Event()
         self.threads = (
             threading.Thread(target=self._run, name="daily-bitget-update", daemon=True),
             threading.Thread(target=self._run_archive, name="daily-bitget-archive", daemon=True),
+            threading.Thread(target=self._run_details, name="bitget-portfolio-details", daemon=True),
         )
 
     def start(self):
@@ -215,6 +113,7 @@ class DailyBitgetUpdate:
 
     def close(self):
         self.stop.set()
+        self.details_changed.set()
         self.refresh.set()
         for thread in self.threads:
             if thread.ident is not None:
@@ -249,6 +148,7 @@ class DailyBitgetUpdate:
             next_run = archive_at + DAY
             try:
                 result = self._update(now.date(), archive_only=True)
+                self.details_changed.set()
                 if result == 0:
                     self.refresh.set()
                 elif not self.stop.is_set():
@@ -259,11 +159,31 @@ class DailyBitgetUpdate:
                 next_run = min(next_run, datetime.now(ZONE) + timedelta(minutes=5))
             self.stop.wait(max(0, (next_run - datetime.now(ZONE)).total_seconds()))
 
+    def _run_details(self):
+        directory = self.output / "bitget_performance"
+        accounts = configured_accounts(Path(self.config))
+        while not self.stop.is_set():
+            self.details_changed.clear()
+            day = datetime.now(ZONE).date()
+            try:
+                if not publish_portfolio_details(
+                    directory, accounts, STRATEGY_START, self.runner_id,
+                    lambda: not self.stop.is_set() and self.is_idle(),
+                ):
+                    self.stop.wait(2)
+                    continue
+            except (ValueError, OSError, sqlite3.Error):
+                self.logger.exception("Bitget portfolio details update failed")
+                self.stop.wait(60)
+                continue
+            midnight = datetime.combine(day + DAY, time.min, ZONE)
+            self.details_changed.wait(max(0, (midnight - datetime.now(ZONE)).total_seconds()))
+
     def _update(self, day, *, archive_only=False):
         command = [
             sys.executable, "-m", "trade.recording.daily_bitget",
             "--config", str(self.config), "--output", str(self.output),
-            "--runner-id", self.runner_id, "--day", str(day),
+            "--day", str(day),
         ]
         if archive_only:
             command.append("--archive-only")
@@ -283,7 +203,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", required=True, type=Path)
     parser.add_argument("--output", required=True, type=Path)
-    parser.add_argument("--runner-id", required=True)
     parser.add_argument("--day", required=True, type=date.fromisoformat)
     parser.add_argument("--archive-only", action="store_true")
     args = parser.parse_args()
@@ -292,7 +211,7 @@ def main():
     accounts = configured_accounts(args.config)
     if args.archive_only:
         return sync_archive(directory / "history.sqlite3", accounts, args.output / "execution_traces")
-    snapshots = publish(directory, accounts, args.day, args.runner_id)
+    snapshots = daily_equity_snapshots(directory, accounts, args.day)
     publish_strategy_curves(directory, args.config, accounts, snapshots, STRATEGY_START, args.day - DAY)
     return 0
 

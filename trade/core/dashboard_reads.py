@@ -11,6 +11,10 @@ from queue import Queue
 DASHBOARD_TIMEOUT_SECONDS = 1.0
 
 
+class DashboardReadUnavailable(RuntimeError):
+    """An expected temporary failure of a display-only read."""
+
+
 class DashboardReads:
     """Keep one daemon worker per read; never queue behind an unfinished call."""
 
@@ -73,6 +77,9 @@ class DashboardReads:
                 if str(exc):
                     raise
                 raise TimeoutError(f"{key} read timed out or is still in progress") from exc
+            except DashboardReadUnavailable:
+                status = "unavailable"
+                raise
             except BaseException:
                 status = "failed"
                 raise
@@ -83,7 +90,7 @@ class DashboardReads:
                     worker_started = getattr(future, "started_monotonic", None)
                     completed = getattr(future, "completed_monotonic", None)
                     logger.log(
-                        logging.INFO if status != "completed" else logging.DEBUG,
+                        logging.DEBUG if status in {"completed", "unavailable"} else logging.INFO,
                         "Dashboard read timing | context=%s request=%s request_id=%s source=%s "
                         "status=%s pending=%s batch_ms=%.1f deadline_ms=%.1f wait_ms=%.1f "
                         "request_age_ms=%.1f worker_queue_ms=%.1f work_ms=%.1f cache_age_ms=%.1f",

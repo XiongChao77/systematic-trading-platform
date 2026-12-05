@@ -6,7 +6,7 @@ from enum import Enum
 from typing import Optional
 from functools import cached_property
 
-from trade.core.dashboard_reads import DashboardReads
+from trade.core.dashboard_reads import DashboardReads, DashboardReadUnavailable
 
 
 class PositionSide(Enum):
@@ -86,6 +86,8 @@ def collect_dashboard(balance, position, *, updated_at=None) -> DashboardSnapsho
             if updated_at is not None:
                 setattr(snapshot, f"{component}_updated_at", updated_at(component))
             setattr(snapshot, f"{component}_available", True)
+        except DashboardReadUnavailable:
+            continue
         except Exception as exc:
             snapshot.errors.append({"component": component, "message": str(exc) or type(exc).__name__})
     return snapshot

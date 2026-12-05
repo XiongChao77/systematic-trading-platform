@@ -4,6 +4,11 @@ export function loadLiveOverview(options) {
   return apiRequest("/api/live/overview", options);
 }
 
+export function loadPortfolioAssets({ viewerId, ...options } = {}) {
+  const query = new URLSearchParams({ viewer_id: viewerId || "", crypto_only: "true" });
+  return apiRequest(`/api/live/strategies?${query}`, options);
+}
+
 export function loadLiveStrategies({ viewerId, ...options } = {}) {
   return apiRequest(`/api/live/strategies?viewer_id=${encodeURIComponent(viewerId || "")}`, options);
 }

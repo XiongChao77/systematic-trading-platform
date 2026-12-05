@@ -19,6 +19,7 @@ from UI.backend.modules.live.store import (
     live_snapshot_store,
 )
 from trade.recording.strategy_curves import CURVES_REPORT_NAME
+from trade.recording.bitget_portfolio_details import latest_portfolio_report
 
 
 logger = logging.getLogger("uvicorn.error")
@@ -58,15 +59,10 @@ router = APIRouter(tags=["live"], route_class=TimedLiveRoute)
 
 @router.get("/api/live/overview")
 def portfolio_overview() -> dict[str, Any]:
-    root = Path(common.PERSISTENCE_DIR) / "live_runner"
-    reports = sorted(
-        root.glob("*/bitget_performance/equity_overview.json"),
-        key=lambda path: path.stat().st_mtime,
-        reverse=True,
-    )
-    if not reports:
+    report = latest_portfolio_report(Path(common.PERSISTENCE_DIR) / "live_runner")
+    if report is None:
         return {"available": False}
-    payload = json.loads(reports[0].read_text(encoding="utf-8"))
+    payload = json.loads(report.read_text(encoding="utf-8"))
     return {"available": True, **payload}
 
 
@@ -80,10 +76,10 @@ async def publish_snapshot(payload: RunnerSnapshot) -> dict[str, Any]:
 
 
 @router.get("/api/live/strategies")
-async def strategies(viewer_id: str = "") -> dict[str, Any]:
+async def strategies(viewer_id: str = "", crypto_only: bool = False) -> dict[str, Any]:
     if viewer_id:
-        live_snapshot_store.watch(viewer_id)
-    return live_snapshot_store.strategies()
+        live_snapshot_store.watch(viewer_id, crypto_only=crypto_only)
+    return live_snapshot_store.strategies(crypto_only=crypto_only)
 
 
 @router.get("/api/live/strategies/{instance_id}")

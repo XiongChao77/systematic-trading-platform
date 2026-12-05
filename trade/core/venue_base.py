@@ -258,6 +258,39 @@ class VenueBase:
             orders=orders,
         )
 
+    def _execute_close(self, action, position, submit_close):
+        if position.dir not in {PositionDir.POSITIVE, PositionDir.NEGATIVE}:
+            return None
+        side = "sell" if position.dir == PositionDir.POSITIVE else "buy"
+        requested_quantity = (
+            float(action.order_qty)
+            if float(action.order_qty) > 0
+            else abs(float(position.size))
+        )
+        submitted_quantity = self.normalize_order_quantity(requested_quantity)
+        quote = self._quote_snapshot()
+        quote_at_utc = datetime.now(UTC)
+        execution_id = uuid.uuid4().hex
+        submitted_at_utc = datetime.now(UTC)
+        result = submit_close(
+            size=submitted_quantity,
+            execution_id=execution_id,
+        )
+        accepted_at_utc = datetime.now(UTC)
+        return self._build_execution_report(
+            execution_id=execution_id,
+            action=action,
+            order_role="exit",
+            side=side,
+            requested_quantity=requested_quantity,
+            submitted_quantity=submitted_quantity,
+            quote=quote,
+            quote_at_utc=quote_at_utc,
+            submitted_at_utc=submitted_at_utc,
+            accepted_at_utc=accepted_at_utc,
+            result=result,
+        )
+
     def execute_action(self, action: TradeIntent):
         """Normalize and execute one strategy intent."""
 
@@ -265,37 +298,7 @@ class VenueBase:
             return None
         if action.action == ActionType.CLOSE:
             position = self.get_current_state()
-            if position.dir not in {PositionDir.POSITIVE, PositionDir.NEGATIVE}:
-                return None
-            side = "sell" if position.dir == PositionDir.POSITIVE else "buy"
-            requested_quantity = (
-                float(action.order_qty)
-                if float(action.order_qty) > 0
-                else abs(float(position.size))
-            )
-            submitted_quantity = self.normalize_order_quantity(requested_quantity)
-            quote = self._quote_snapshot()
-            quote_at_utc = datetime.now(UTC)
-            execution_id = uuid.uuid4().hex
-            submitted_at_utc = datetime.now(UTC)
-            result = self.close_position(
-                size=submitted_quantity,
-                execution_id=execution_id,
-            )
-            accepted_at_utc = datetime.now(UTC)
-            return self._build_execution_report(
-                execution_id=execution_id,
-                action=action,
-                order_role="exit",
-                side=side,
-                requested_quantity=requested_quantity,
-                submitted_quantity=submitted_quantity,
-                quote=quote,
-                quote_at_utc=quote_at_utc,
-                submitted_at_utc=submitted_at_utc,
-                accepted_at_utc=accepted_at_utc,
-                result=result,
-            )
+            return self._execute_close(action, position, self.close_position)
         if action.action == ActionType.OPEN:
             is_buy = action.target_dir == PositionDir.POSITIVE
             requested_quantity = float(action.order_qty)

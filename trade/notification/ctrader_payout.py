@@ -5,7 +5,7 @@ from decimal import Decimal
 from pathlib import Path
 import threading
 
-from trade.venue.live.ctrader.ctrader_venue import CTraderVenue
+from trade.venue.live.ctrader.ctrader_venue import CTraderRequestError, CTraderVenue
 
 
 class CTraderPayoutReminder:
@@ -17,15 +17,19 @@ class CTraderPayoutReminder:
         self.logger = logger
         self.state_dir = Path(output_dir) / "payout_notifications" if output_dir else None
         self.accounts = {}
+        self.account_markets = {}
         self.sent = set()
         self.stop = threading.Event()
         self.thread = threading.Thread(target=self._run, name="ctrader-payout", daemon=True)
         conflicting_accounts = set()
         for pipeline in pipelines:
             venue = pipeline.venue
-            if not isinstance(venue, CTraderVenue) or pipeline.spec.venue_config.stage != "account":
+            if not isinstance(venue, CTraderVenue):
                 continue
             key = f"{venue.api.environment}-{venue.account_id}"
+            self.account_markets.setdefault(key, []).append(venue)
+            if pipeline.spec.venue_config.stage != "account":
+                continue
             existing = self.accounts.get(key)
             if existing is not None and (
                 existing.spec.broker_config.initial_equity != pipeline.spec.broker_config.initial_equity
@@ -66,9 +70,16 @@ class CTraderPayoutReminder:
             created = venue.get_firm_daily_reset_date(venue.account_registered_at_utc, venue.firm)
             if (today - created).days < self.MIN_ACCOUNT_DAYS:
                 return
+            if all(market.market_is_scheduled_closed() for market in self.account_markets[key]):
+                return
 
             initial = Decimal(str(pipeline.spec.broker_config.initial_equity))
-            balance = Decimal(str(venue.get_realized_account_balance()))
+            try:
+                balance = Decimal(str(venue.get_realized_account_balance()))
+            except CTraderRequestError as exc:
+                if exc.error_code != "CANT_ROUTE_REQUEST":
+                    raise
+                return
             profit = (balance - initial) / initial
             if profit <= self.PROFIT_THRESHOLD or self.stop.is_set():
                 return

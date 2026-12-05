@@ -36,7 +36,9 @@ def initialize_strategies(path, pipelines):
             if record["strategy_hash"] != pipeline.spec.hash_id:
                 raise ValueError(f"Initial state strategy hash mismatch: {instance_id}")
         else:
-            balance = float(pipeline.venue.get_dashboard_balance().balance)
+            balance = getattr(pipeline, "initial_balance", None)
+            if balance is None:
+                balance = float(pipeline.venue.get_dashboard_balance().balance)
             if not math.isfinite(balance) or balance < 0:
                 raise ValueError(f"Invalid initial balance for {instance_id}")
             records[instance_id] = {

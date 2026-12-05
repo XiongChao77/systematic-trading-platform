@@ -8,7 +8,7 @@ import csv
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 import json
-from math import sqrt
+from math import isfinite, sqrt
 from pathlib import Path
 import sqlite3
 from statistics import mean, stdev
@@ -61,14 +61,34 @@ def complete_bill_dates(coverage, zone):
     return first, last
 
 
-def report(db, accounts, zone, requested_start, requested_end):
+def risk_metrics(returns, nav, drawdown):
+    try:
+        annual = nav ** (365 / len(returns)) - 1 if returns else None
+    except OverflowError:
+        annual = None
+    volatility = stdev(returns) if len(returns) > 1 else 0
+    calmar = annual / drawdown if drawdown and annual is not None else None
+    return {
+        "annualized_return": annual,
+        "sharpe_zero_risk_free": mean(returns) * sqrt(365) / volatility if volatility else None,
+        "daily_max_drawdown": drawdown,
+        "calmar": calmar if calmar is not None and isfinite(calmar) else None,
+    }
+
+
+def report(db, accounts, zone, requested_start, requested_end, *, through_ms=None):
     coverage = bill_checkpoints(db, accounts)
     first, last = complete_bill_dates(coverage, zone)
     start, end = requested_start or first, requested_end or last
-    if start < first or end > last or start > end:
+    complete_right = day_stamp(end + DAY, zone)
+    right = complete_right if through_ms is None else through_ms
+    if (
+        start < first or start > end or right <= day_stamp(end, zone)
+        or right > complete_right or right > min(row[1] for row in coverage.values())
+    ):
         raise ValueError(f"Use complete dates within {first} through {last}")
 
-    left, right = day_stamp(start, zone), day_stamp(end + DAY, zone)
+    left = day_stamp(start, zone)
     opening = ZERO
     events = defaultdict(lambda: [ZERO, ZERO])
     for account in coverage:
@@ -166,18 +186,14 @@ def report(db, accounts, zone, requested_start, requested_end):
         rows.append((day, close, float(current_nav), ret, float(current_nav / daily_peak - 1)))
         balance, nav = close, current_nav
     drawdown = -min(row[4] for row in rows)
-    annual_return = float(nav) ** (365 / len(returns)) - 1 if returns else None
-    volatility = stdev(returns) if len(returns) > 1 else 0
     return rows, {
         "start": str(start), "end": str(end), "timezone": str(zone),
         "accounts": len(coverage), "funded_days": len(returns),
         "basis": "USDT realized NAV, external transfers adjusted",
         "opening_balance": float(opening), "closing_balance": float(balance),
         "net_transfers": float(flows), "total_return": float(nav - 1),
-        "annualized_return": annual_return,
-        "sharpe_zero_risk_free": mean(returns) * sqrt(365) / volatility if volatility else None,
-        "daily_max_drawdown": drawdown, "bill_event_max_drawdown": float(event_drawdown),
-        "calmar": annual_return / drawdown if drawdown and annual_return is not None else None,
+        **risk_metrics(returns, float(nav), drawdown),
+        "bill_event_max_drawdown": float(event_drawdown),
     }
 
 

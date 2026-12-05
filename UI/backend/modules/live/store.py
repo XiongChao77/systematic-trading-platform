@@ -9,6 +9,7 @@ from threading import Condition, RLock
 from typing import Any
 
 from UI.backend.modules.live.models import RunnerSnapshot, StrategySnapshot
+from trade.monitoring import LIVE_DISPLAY_VENUES
 
 
 RUNNER_STALE_SECONDS = 5.0
@@ -121,13 +122,13 @@ class LiveSnapshotStore:
             )
             return {"accepted": True, "strategy_count": len(incoming)}
 
-    def watch(self, viewer_id: str, instance_id: str | None = None) -> None:
+    def watch(self, viewer_id: str, instance_id: str | None = None, *, crypto_only: bool = False) -> None:
         """Renew a page lease; multiple tabs contribute independent demands."""
         with self._lock:
             now = self._now()
             previous = self._viewers.get(viewer_id)
-            changed = previous is None or previous[1] != instance_id or (now - previous[0]).total_seconds() >= 10
-            self._viewers[viewer_id] = (now, instance_id)
+            changed = previous is None or previous[1:] != (instance_id, crypto_only) or (now - previous[0]).total_seconds() >= 10
+            self._viewers[viewer_id] = (now, instance_id, crypto_only)
             if changed:
                 self._demand_version += 1
                 self._demand_changed.notify_all()
@@ -147,19 +148,27 @@ class LiveSnapshotStore:
         with self._lock:
             now = self._now()
             overview = 0.0
+            crypto_overview = 0.0
             details = {}
-            for viewer_id, (renewed, instance_id) in list(self._viewers.items()):
+            for viewer_id, (renewed, instance_id, crypto_only) in list(self._viewers.items()):
                 remaining = 10.0 - (now - renewed).total_seconds()
                 if remaining <= 0:
                     self._viewers.pop(viewer_id, None)
                     continue
                 if instance_id is None:
-                    overview = max(overview, remaining)
+                    if crypto_only:
+                        crypto_overview = max(crypto_overview, remaining)
+                    else:
+                        overview = max(overview, remaining)
                 else:
                     strategy = self._strategies.get(instance_id)
                     if strategy is not None and strategy.runner_id == runner_id:
                         details[instance_id] = max(details.get(instance_id, 0.0), remaining)
-            return {"overview_seconds": overview, "detail_seconds": details}
+            return {
+                "overview_seconds": overview,
+                "crypto_overview_seconds": crypto_overview,
+                "detail_seconds": details,
+            }
 
     def _remove_runner_strategies(self, runner_id: str, runner_instance_id: str) -> None:
         for strategy_id, state in list(self._strategies.items()):
@@ -218,17 +227,22 @@ class LiveSnapshotStore:
             ]
         return payload
 
-    def strategies(self) -> dict[str, Any]:
+    def strategies(self, *, crypto_only: bool = False) -> dict[str, Any]:
         now = self._now()
         with self._lock:
             items = [
                 self._public_strategy(state, now)
                 for _, state in sorted(self._strategies.items())
+                if not crypto_only or state.snapshot.venue.casefold() in LIVE_DISPLAY_VENUES
             ]
+            runner_ids = {item["runner_id"] for item in items} if crypto_only else self._runners.keys()
             available_runners = sum(
-                self._runner_available(runner, now)
-                for runner in self._runners.values()
+                self._runner_available(self._runners[runner_id], now)
+                for runner_id in runner_ids
             )
+            summary = self._pnl_summary(items)
+            if crypto_only:
+                summary.pop("ctrader")
             return {
                 "items": [
                     {
@@ -258,11 +272,11 @@ class LiveSnapshotStore:
                     }
                     for item in items
                 ],
-                "pnl_summary": self._pnl_summary(items),
+                "pnl_summary": summary,
                 "runners": {
-                    "total": len(self._runners),
+                    "total": len(runner_ids),
                     "available": available_runners,
-                    "unavailable": len(self._runners) - available_runners,
+                    "unavailable": len(runner_ids) - available_runners,
                     "stale_after_seconds": self.stale_seconds,
                 },
             }

@@ -11,6 +11,7 @@ import uuid
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
+from functools import partial
 from dataclasses import replace
 from decimal import Decimal, ROUND_DOWN, ROUND_HALF_UP
 from types import SimpleNamespace
@@ -22,10 +23,12 @@ from trade.core.dashboard_base import (
     AccountDashboard,
     AccountPosition,
     AccountPositionComponent,
+    DashboardSnapshot,
     MarginMode,
     PositionSide,
 )
 from trade.core.execution_status import order_status
+from trade.core.dashboard_reads import DashboardReadUnavailable
 from trade.core.execution import (
     ExecutionEvent,
     ExecutionFill,
@@ -33,7 +36,7 @@ from trade.core.execution import (
 )
 from trade.core.protocol import AccountView, Firm, OrderType, PositionDir, PositionView
 from trade.core.venue_base import VenueBase
-from trade.venue.live.ctrader.trading_schedule import seconds_until_close
+from trade.venue.live.ctrader.trading_schedule import MarketCalendar
 from twisted.application.internet import ClientService
 from ctrader_open_api import Client, EndPoints, Protobuf, TcpProtocol
 from ctrader_open_api.messages import (
@@ -48,6 +51,10 @@ class CTraderConnectionUnavailable(ConnectionError):
 
 class CTraderRequestError(RuntimeError):
     """An explicit error response from the broker, not a transport failure."""
+
+    def __init__(self, message, *, error_code=None):
+        super().__init__(message)
+        self.error_code = error_code
 
 
 # Binance USDT market-data symbols to FTMO's current cTrader crypto CFD symbols.
@@ -1069,10 +1076,11 @@ class CTraderOpenApiConnection:
             response = outcome["response"]
             response_name = response.__class__.__name__
             if response_name.endswith("ErrorRes") or response_name.endswith("ErrorEvent"):
+                error_code = getattr(response, "errorCode", response_name)
                 raise CTraderRequestError(
                     f"cTrader request {message_name} failed: "
-                    f"{getattr(response, 'errorCode', response_name)}: "
-                    f"{getattr(response, 'description', '')}"
+                    f"{error_code}: {getattr(response, 'description', '')}",
+                    error_code=error_code,
                 )
             success = True
             return response
@@ -1414,6 +1422,7 @@ class CTraderVenue(VenueBase, AccountDashboard):
                     f"trader_login: expected {self.trader_login}, "
                     f"got {response_trader_login}"
                 )
+        self.startup_balance = self._money(trader.balance, trader.moneyDigits)
         registration_ms = int(getattr(trader, "registrationTimestamp", 0) or 0)
         self.account_registered_at_utc = None
         if registration_ms > 0:
@@ -1463,8 +1472,7 @@ class CTraderVenue(VenueBase, AccountDashboard):
         self.symbol_id = int(light_symbol.symbolId)
 
         symbol_info = self._load_symbol_details()
-        self._schedule_symbol = symbol_info
-        self._schedule_loaded_at = time.monotonic()
+        self.market_calendar = MarketCalendar(symbol_info)
         self.volume_min = max(1, int(getattr(symbol_info, "minVolume", 0) or 1))
         self.volume_step = max(1, int(getattr(symbol_info, "stepVolume", 0) or 1))
         self.volume_max = int(getattr(symbol_info, "maxVolume", 0) or 0)
@@ -1493,11 +1501,19 @@ class CTraderVenue(VenueBase, AccountDashboard):
             raise RuntimeError(f"cTrader returned no details for symbol {self.symbol}")
         return details.symbol[0]
 
+    def refresh_market_schedule(self) -> None:
+        self.market_calendar.refresh(self._load_symbol_details, max_age=60)
+
+    def market_is_scheduled_closed(self) -> bool:
+        try:
+            return self.market_calendar.seconds_remaining() == 0
+        except (ValueError, KeyError, OverflowError):
+            return False
+
     def seconds_until_market_close(self) -> float:
-        if time.monotonic() - self._schedule_loaded_at >= 60:
-            self._schedule_symbol = self._load_symbol_details()
-            self._schedule_loaded_at = time.monotonic()
-        return seconds_until_close(self._schedule_symbol, datetime.now(timezone.utc))
+        # Allow an idle refresh cycle to finish before trading needs a fresh calendar.
+        self.market_calendar.refresh(self._load_symbol_details, max_age=120)
+        return self.market_calendar.seconds_remaining()
 
     @staticmethod
     def _money(value: int, digits: int) -> float:
@@ -1560,21 +1576,39 @@ class CTraderVenue(VenueBase, AccountDashboard):
         return position.opened_at
 
     def get_dashboard_snapshot(self):
+        if self.market_is_scheduled_closed():
+            return DashboardSnapshot()
         # All three reads are independent. Each response is reused by both cards.
         names = ("ProtoOATraderReq", "ProtoOAGetPositionUnrealizedPnLReq", "ProtoOAReconcileReq")
         started = time.monotonic()
         request_ids = {name: f"dashboard-{uuid.uuid4()}" for name in names}
+
+        def read(name):
+            if self.market_is_scheduled_closed():
+                raise DashboardReadUnavailable("cTrader symbol is outside its trading schedule")
+            try:
+                return self.api.request(
+                    name, client_message_id=request_ids[name], ctidTraderAccountId=self.account_id,
+                )
+            except CTraderRequestError as exc:
+                if exc.error_code != "CANT_ROUTE_REQUEST":
+                    raise
+                raise DashboardReadUnavailable(str(exc)) from exc
+
         self._dashboard_local.pending = self.dashboard_reads.batch({
-            name: lambda name=name: self.api.request(
-                name, client_message_id=request_ids[name],
-                ctidTraderAccountId=self.account_id,
-            ) for name in names
+            name: lambda name=name: read(name) for name in names
         }, logger=self.logger, context=f"ctrader:{self.account_id}:{self.label}", request_ids=request_ids)
         updated_at = {}
+        route_unavailable = False
 
         def collect(component, operation):
+            nonlocal route_unavailable
             self._dashboard_local.read_times = []
-            value = operation()
+            try:
+                value = operation()
+            except DashboardReadUnavailable:
+                route_unavailable = True
+                raise
             updated_at[component] = min(self._dashboard_local.read_times)
             return value
 
@@ -1586,7 +1620,7 @@ class CTraderVenue(VenueBase, AccountDashboard):
             )
             elapsed_ms = (time.monotonic() - started) * 1000
             self.logger.log(
-                logging.INFO if snapshot.errors or elapsed_ms >= 500 else logging.DEBUG,
+                logging.INFO if snapshot.errors or (elapsed_ms >= 500 and not route_unavailable) else logging.DEBUG,
                 "cTrader dashboard timing | account=%s label=%s total_ms=%.1f deadline_ms=1000 "
                 "account_available=%s position_available=%s requests=%s",
                 self.account_id, self.label, elapsed_ms, snapshot.account_available,
@@ -2421,15 +2455,37 @@ class CTraderVenue(VenueBase, AccountDashboard):
                 time.sleep(float(interval_ms) / 1000.0)
         return responses
 
+    def close_before_market_shutdown(self, action, deadline):
+        """Reconcile owned positions and active market exits before each submission."""
+        snapshot = self.api.request("ProtoOAReconcileReq", ctidTraderAccountId=self.account_id)
+        owned = self._filter_positions(snapshot)
+        if not owned:
+            return True, None
+        pending = {
+            order.positionId for order in snapshot.order
+            if order.closingOrder and order.orderType in (self.MARKET_ORDER, OpenApiModelMessages_pb2.MARKET_RANGE)
+        }
+        ready = [position for position in owned if position.positionId not in pending]
+        if not ready:
+            return False, None
+        report = self._execute_close(
+            action, self._state_from_positions(ready), partial(self._close_positions, ready, deadline=deadline),
+        )
+        return False, report
+
     def close_position(self, size=None, execution_id=None, **kwargs):
         if kwargs:
             raise TypeError(f"Unsupported cTrader close arguments: {sorted(kwargs)}")
-        positions = self._positions()
+        return self._close_positions(self._positions(), size, execution_id)
+
+    def _close_positions(self, positions, size, execution_id, *, deadline=None):
         if not positions:
             return []
         remaining = None if size is None else self._normalize_volume(abs(float(size)))
         responses = []
         for index, position in enumerate(positions):
+            if deadline is not None and time.monotonic() >= deadline:
+                raise TimeoutError("Market-close window expired before submission")
             available = int(position.tradeData.volume)
             volume = available if remaining is None else min(available, remaining)
             if volume <= 0:

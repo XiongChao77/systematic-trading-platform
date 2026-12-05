@@ -10,12 +10,15 @@ const NAVIGATION = [
 
 export function createAppShell(root) {
   root.innerHTML = `
-    <div class="app-shell">
-      <aside class="app-sidebar" aria-label="Primary navigation">
+    <div class="app-shell sidebar-collapsed">
+      <aside id="app-sidebar" class="app-sidebar" aria-label="Primary navigation">
         <div class="brand">
-          <span class="brand-mark" aria-hidden="true">SC</span>
-          <div>
-            <strong>Strategy Center</strong>
+          <button type="button" class="sidebar-toggle" aria-label="Expand navigation"
+            title="Expand navigation" aria-controls="app-sidebar" aria-expanded="false">
+            <span aria-hidden="true"></span>
+          </button>
+          <div class="brand-text">
+            <strong>Quantitative Platform</strong>
             <span>Research workspace</span>
           </div>
         </div>
@@ -32,6 +35,15 @@ export function createAppShell(root) {
   `;
 
   const navigation = root.querySelector(".app-navigation");
+  const shell = root.querySelector(".app-shell");
+  const toggle = root.querySelector(".sidebar-toggle");
+  toggle.addEventListener("click", () => {
+    const collapsed = shell.classList.toggle("sidebar-collapsed");
+    const label = collapsed ? "Expand navigation" : "Collapse navigation";
+    toggle.setAttribute("aria-expanded", String(!collapsed));
+    toggle.setAttribute("aria-label", label);
+    toggle.title = label;
+  });
   const navItems = new Map();
 
   for (const item of NAVIGATION) {
@@ -44,9 +56,11 @@ export function createAppShell(root) {
 
     const link = document.createElement(item.disabled ? "button" : "a");
     link.className = `nav-item${item.disabled ? " disabled" : ""}`;
+    link.setAttribute("aria-label", item.label);
+    link.title = item.label;
     link.innerHTML = `
       <span class="nav-icon" aria-hidden="true">${item.short}</span>
-      <span>${item.label}</span>
+      <span class="nav-label">${item.label}</span>
       ${item.disabled ? '<span class="nav-status">Soon</span>' : ""}
     `;
     if (item.disabled) {

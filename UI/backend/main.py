@@ -1,4 +1,4 @@
-"""Unified Strategy Center API and frontend deployment entry point.
+"""Unified Quantitative Platform API and frontend deployment entry point.
 
 Run from the repository root with::
 
@@ -10,11 +10,16 @@ For deployment, build ``UI/quant-ui`` first and FastAPI serves its ``dist``.
 
 from __future__ import annotations
 
+from asyncio import to_thread
+from contextlib import asynccontextmanager
+import logging
 from pathlib import Path
+from threading import Event, Thread
 from typing import Any
 
+from data_process import common
 from fastapi import FastAPI, HTTPException
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 from starlette.middleware.gzip import GZipMiddleware
 
@@ -22,16 +27,41 @@ from UI.backend.modules.backtests import router as backtests_router
 from UI.backend.modules.experiments import router as experiments_router
 from UI.backend.modules.labels import router as labels_router
 from UI.backend.modules.live import router as live_router
+from UI.backend.modules.live.portfolio_preview import maintain_preview
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 FRONTEND_DIST = PROJECT_ROOT / "UI" / "quant-ui" / "dist"
+SITE_NAME = "Quantitative Platform"
 
 
 def create_app() -> FastAPI:
     """Build the single FastAPI application used by every UI module."""
 
-    application = FastAPI(title="Strategy Center", version="1.0")
+    persistence = Path(common.PERSISTENCE_DIR)
+    preview = persistence / "website" / "preview.png"
+    ready = Event()
+
+    @asynccontextmanager
+    async def lifespan(_application):
+        stop = Event()
+        ready.clear()
+        worker = Thread(
+            target=maintain_preview, args=(persistence / "live_runner", preview, ready, stop),
+            name="portfolio-preview", daemon=True,
+        )
+        try:
+            worker.start()
+        except RuntimeError:
+            logging.getLogger(__name__).exception("Could not start portfolio preview worker")
+        try:
+            yield
+        finally:
+            stop.set()
+            if worker.ident is not None:
+                await to_thread(worker.join, 2)
+
+    application = FastAPI(title=SITE_NAME, version="1.0", lifespan=lifespan)
     application.add_middleware(GZipMiddleware, minimum_size=1_024)
     application.include_router(experiments_router)
     application.include_router(backtests_router)
@@ -42,7 +72,7 @@ def create_app() -> FastAPI:
     def health() -> dict[str, Any]:
         return {
             "status": "ok",
-            "application": "Strategy Center",
+            "application": SITE_NAME,
             "modules": ["live", "experiments", "backtests", "labels"],
             "frontend_built": (FRONTEND_DIST / "index.html").is_file(),
         }
@@ -55,6 +85,16 @@ def create_app() -> FastAPI:
             name="frontend-assets",
         )
 
+    @application.api_route("/preview.png", methods=["GET", "HEAD"], include_in_schema=False)
+    def portfolio_preview() -> Response:
+        if not ready.is_set():
+            raise HTTPException(status_code=503, detail="Portfolio preview is not available yet")
+        try:
+            image = preview.read_bytes()
+        except OSError as exc:
+            raise HTTPException(status_code=503, detail="Portfolio preview is not available yet") from exc
+        return Response(image, media_type="image/png", headers={"Cache-Control": "public, max-age=300"})
+
     @application.get("/{frontend_path:path}", include_in_schema=False)
     def frontend(frontend_path: str) -> FileResponse:
         if frontend_path == "api" or frontend_path.startswith("api/"):
@@ -65,7 +105,7 @@ def create_app() -> FastAPI:
             raise HTTPException(
                 status_code=503,
                 detail=(
-                    "The Strategy Center frontend has not been built. "
+                    f"The {SITE_NAME} frontend has not been built. "
                     "Run npm run build in UI/quant-ui."
                 ),
             )
