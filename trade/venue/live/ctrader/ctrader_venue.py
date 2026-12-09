@@ -1513,7 +1513,7 @@ class CTraderVenue(VenueBase, AccountDashboard):
     def seconds_until_market_close(self) -> float:
         # Allow an idle refresh cycle to finish before trading needs a fresh calendar.
         self.market_calendar.refresh(self._load_symbol_details, max_age=120)
-        return self.market_calendar.seconds_remaining()
+        return self.market_calendar.seconds_remaining(max_break_seconds=3600)
 
     @staticmethod
     def _money(value: int, digits: int) -> float:

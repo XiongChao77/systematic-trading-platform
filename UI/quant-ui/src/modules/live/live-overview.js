@@ -8,6 +8,7 @@ const CRYPTO_VENUE_LABELS = new Map([
   ["bybit", "Bybit"],
 ]);
 const DAY_MS = 86_400_000;
+const GROWTH_FUTURE_DAYS = 2;
 const money = new Intl.NumberFormat("en-US", {
   minimumFractionDigits: 2, maximumFractionDigits: 2, signDisplay: "negative",
 });
@@ -191,8 +192,17 @@ export function mountOverview(container, context) {
     find("growth-status").textContent = points.length
       ? "Bitget cumulative realized return, adjusted for deposits and withdrawals."
       : "Waiting for archived Bitget returns.";
-    growthLine.setData(chartPoints(points, "return"));
-    if (points.length) growth.timeScale().fitContent();
+    const data = chartPoints(points, "return");
+    if (data.length) {
+      const lastDay = Date.parse(data.at(-1).time);
+      for (let offset = 1; offset <= GROWTH_FUTURE_DAYS; offset += 1) {
+        data.push({ time: utcDate(lastDay + offset * DAY_MS) });
+      }
+    }
+    growthLine.setData(data);
+    if (data.length) {
+      growth.timeScale().setVisibleLogicalRange({ from: 0, to: data.length - 1 });
+    }
   }
 
   function renderLive() {
