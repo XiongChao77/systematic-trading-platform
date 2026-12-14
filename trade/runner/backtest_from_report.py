@@ -134,6 +134,8 @@ def build_runner_config(
         train_output_dir=str(train_output_dir),
         device=str(data_params.get("device", "cpu")),
         symbol=str(data_params["symbol"]) if data_params.get("symbol") else None,
+        backtest_start=data_params.get("backtest_start"),
+        backtest_end=data_params.get("backtest_end"),
     )
     runner_config = backtest_entry.RunnerConfig(
         strategy_config=strategy_config,

@@ -48,3 +48,8 @@ orderbook_output
 test*
 .vscode/
 experiment/sweep_outputs/
+
+# Retain the explicitly invoked volatility model-validation tool.
+!/test/
+!/test/offline/
+!/test/offline/test_volatility_forecast_comparison.py

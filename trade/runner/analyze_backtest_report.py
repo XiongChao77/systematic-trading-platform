@@ -527,7 +527,7 @@ def plot_equity_curves(
     if not results:
         return None
 
-    period_order = ("development", "forward", "all")
+    period_order = ("development", "long", "forward", "all")
 
     def period_reports(result: dict, *, include_forward=include_oos):
         if not isinstance(result, dict):

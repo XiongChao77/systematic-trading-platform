@@ -7,6 +7,7 @@ import random
 import time
 import argparse
 import json
+import shutil
 
 import pandas as pd
 from dataclasses import asdict, dataclass
@@ -168,6 +169,7 @@ def _fit_window_model(
         metrics=metrics,
         save_dir=save_dir,
         model_label=model_label,
+        evaluation_split="Valid",
     )
     return FittedWindowModel(task_type=task_type, model=model, report=report, save_dir=save_dir,
                      task=task, feature_names=prepared.feature_names)
@@ -454,7 +456,7 @@ def _execute_windows(
             if saved["phase"] == "development":
                 development_predictions.append(window)
             for config in configs:
-                if config.train_task in saved.get("oos_metrics", {}):
+                if saved["phase"] == "development" and config.train_task in saved.get("oos_metrics", {}):
                     path = os.path.join(save_dir, saved["fold_id"], config.train_task, "oos_evaluation.pt")
                     evaluations[config.train_task].append(torch.load(path, map_location="cpu", weights_only=False))
             logger.info("Reusing completed window %s (%d/%d)", saved["fold_id"], index + 1, len(folds))
@@ -580,7 +582,8 @@ def _execute_windows(
             oos_start, oos_end, fold_dir, fold, device, logger,
         )
         for task_type, result in oos_results.items():
-            evaluations[task_type].append(result)
+            if fold["phase"] == "development":
+                evaluations[task_type].append(result)
         task_strategies = {task_type: fitted.task for task_type, fitted in fitted_models.items()}
         del fitted, fitted_models
         model_dir = next(iter(role_dirs.values()))
@@ -676,14 +679,27 @@ def _execute_windows(
     manifest["development_predictions"] = "development_predictions.pkl"
     manifest["prediction_columns"] = list(stitched.columns)
     manifest["oos_metrics"] = {}
+    manifest["oos_metrics_scope"] = "development_oos"
     for task_type, results in evaluations.items():
         if results:
             combined = _combine_predictions(results)
             metrics = _evaluation_metrics(combined, task_strategies[task_type])
             manifest["oos_metrics"][task_type] = metrics
             torch.save(combined, os.path.join(save_dir, f"{task_type}_oos_evaluation.pt"))
+            log_evaluation_report(
+                logger, task_type=task_type, metrics=metrics,
+                save_dir=save_dir, model_label="Combined_Development_OOS",
+            )
     with open(os.path.join(save_dir, "oos_metrics.json"), "w", encoding="utf-8") as handle:
         json.dump(manifest["oos_metrics"], handle, indent=2)
+    reports = {
+        task_type: {"task_type": task_type, "test": metrics}
+        for task_type, metrics in manifest["oos_metrics"].items()
+    }
+    if reports:
+        report = next(iter(reports.values())) if len(reports) == 1 else reports
+        with open(os.path.join(save_dir, "metrics.json"), "w", encoding="utf-8") as handle:
+            json.dump(report, handle, indent=2)
     _save_rolling_binary_oos_curves(stitched, manifest, configs, save_dir, logger)
     manifest["status"] = "complete"
     write_manifest()
@@ -695,7 +711,7 @@ def _execute_windows(
 def train_windows(
     *, configs=None, windows=None, rolling_config=None,
     prep_output_dir=common.DATA_OUT_DIR, save_dir=None, logger=None,
-    include_forward=True, resume=False,
+    include_forward=True, resume=False, overwrite=False,
 ) -> dict:
     """Train fresh models on one explicit window or a sequence of windows.
 
@@ -707,6 +723,8 @@ def train_windows(
     from model.artifacts import copy_data_config_meta
 
     logger = logger or logging.getLogger("train")
+    if resume and overwrite:
+        raise ValueError("resume and overwrite cannot be combined")
     configs = list(configs if configs is not None else [SingleModelConfig])
     if len(configs) not in (1, 2):
         raise ValueError("Window training requires one model or two ordered fusion heads")
@@ -759,10 +777,10 @@ def train_windows(
     if not folds:
         raise ValueError("No eligible training windows")
     if save_dir is None:
-        stamp = pd.Timestamp.now(tz="UTC").strftime("%Y%m%dT%H%M%S%fZ")
-        save_dir = os.path.join(common.TRAIN_OUT_DIR, f"{mode}_{stamp}")
+        save_dir = os.path.join(common.TRAIN_OUT_DIR, "default")
     manifest = {
         "status": "running", "data_id": provenance["data_id"],
+        "prep_output_dir": os.path.abspath(prep_output_dir),
         "prediction_contract": 1,
         "include_forward": include_forward, "window_mode": mode,
         "forward_start": forward_start.isoformat(),
@@ -772,6 +790,15 @@ def train_windows(
         "folds": [], "predictions": "oos_predictions.pkl",
     }
     manifest_path = os.path.join(save_dir, "rolling_manifest.json")
+    if overwrite and os.path.exists(save_dir):
+        output_path = os.path.realpath(save_dir)
+        protected_paths = (os.path.realpath(prep_output_dir), os.path.realpath(common.PROJECT_DIR))
+        if any(os.path.commonpath((output_path, path)) == output_path for path in protected_paths):
+            raise ValueError("Training output must not contain prepared data or project source")
+        if os.path.islink(save_dir):
+            raise ValueError("Training output directory must not be a symbolic link")
+        logger.info("Overwriting training output: %s", os.path.abspath(save_dir))
+        shutil.rmtree(save_dir)
     if os.path.exists(manifest_path):
         if not resume:
             raise FileExistsError("Training output already exists; pass resume=True to continue")
@@ -849,10 +876,10 @@ if __name__ == "__main__":
     parser.add_argument("--mode", choices=("sliding", "expanding"), default="expanding",
                         help="Training window mode used with --rolling")
     parser.add_argument("--prep-output-dir", default=common.DATA_OUT_DIR)
-    parser.add_argument("--save-dir")
-    parser.add_argument("--resume", action="store_true", help="Resume completed windows in --save-dir")
+    parser.add_argument("--save-dir", help="Training output directory; existing contents are replaced unless --resume is set")
+    parser.add_argument("--resume", action="store_true", help="Continue existing training instead of replacing its output")
     parser.add_argument("--train-months", type=int, default=12)
-    parser.add_argument("--validation-months", type=int, default=2)
+    parser.add_argument("--validation-months", type=int, default=3)
     parser.add_argument("--oos-months", type=int, default=3)
     parser.add_argument("--oos-days", type=int, help="Retrain every N days; overrides --oos-months")
     parser.add_argument("--train-days", type=int, help="Training history in days; overrides --train-months")
@@ -869,6 +896,7 @@ if __name__ == "__main__":
     try:
         train_windows(
             resume=args.resume,
+            overwrite=not args.resume,
             configs=[SingleModelConfig],
             windows=windows,
             rolling_config=RollingConfig(

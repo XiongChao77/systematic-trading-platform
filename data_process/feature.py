@@ -1786,27 +1786,19 @@ FEATURE_LIST_CRYPTOCURRENCY = [
     # =========================
     # Raw Market State
     # =========================
-    "open",
-    "high",
-    "low",
-    "close",
-    "volume",
-    "Smart_Money_2_0_30",
-    "Smart_Money_2_0_60",
+    # "open",
+    # "high",
+    # "low",
+    # "close",
+    # "volume",
     "Smart_Money_2_0_240",
-    "Smart_PriceImpact_30",
-    "Smart_PriceImpact_60",
     "Smart_PriceImpact_240",
-    "Smart_VolDecay_30",
-    "Smart_VolDecay_60",
     "Smart_VolDecay_240",
-    "Smart_Minute_Enhanced_30",
-    "Smart_Minute_Enhanced_60",
     "Smart_Minute_Enhanced_240",
     "number_of_trades",  # CRYPTO_ONLY: not enabled in FEATURE_LIST_COMMODITY
     "quote_asset_volume",  # CRYPTO_ONLY: not enabled in FEATURE_LIST_COMMODITY
-    "taker_buy_base_volume",  # CRYPTO_ONLY: not enabled in FEATURE_LIST_COMMODITY
-    "taker_buy_quote_volume",  # CRYPTO_ONLY: not enabled in FEATURE_LIST_COMMODITY
+    # "taker_buy_base_volume",  # CRYPTO_ONLY: not enabled in FEATURE_LIST_COMMODITY
+    # "taker_buy_quote_volume",  # CRYPTO_ONLY: not enabled in FEATURE_LIST_COMMODITY
     # =========================
     # 1) Trend / directional persistence: whether price has continuation
     # =========================

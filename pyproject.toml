@@ -40,6 +40,9 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+volatility = [
+    "arch>=7.2.0",
+]
 ctrader = [
     "ctrader-open-api==0.9.2",
 ]

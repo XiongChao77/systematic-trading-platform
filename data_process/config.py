@@ -12,9 +12,9 @@ DOGE_15m_TBM =common.BaseDefine(
     vol_ewma_span=192,
     vol_sma_window=2688,
     predict_num=4*24,
-    vol_multiplier_long=10,
+    vol_multiplier_long=12,
     stop_multiplier_rate_long=0.618,
-    vol_multiplier_short=10,
+    vol_multiplier_short=12,
     stop_multiplier_rate_short=0.618,
     tbm_take_profit_price="close", min_expected_move_pct=0.1, version = 0,
 )

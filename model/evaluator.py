@@ -464,6 +464,7 @@ def log_evaluation_report(
     metrics: dict,
     save_dir: str,
     model_label: str = "Model",
+    evaluation_split: str = "Test",
 ) -> None:
     """Print task metrics and the artifact save path."""
     if metrics.get("prediction_type") == "continuous":
@@ -517,17 +518,20 @@ def log_evaluation_report(
     loss_str = f"{metrics['loss']:.4f}" if metrics["loss"] is not None else "n/a"
     if regression_metrics:
         logger.info(
-            "Test MAE: %.4f | Test RMSE: %.4f | Test Loss: %s",
+            "%s MAE: %.4f | %s RMSE: %.4f | %s Loss: %s",
+            evaluation_split,
             regression_metrics["mae"],
+            evaluation_split,
             regression_metrics["rmse"],
+            evaluation_split,
             loss_str,
         )
     else:
-        logger.info("Test macro-F1: %.4f | Test Loss: %s", metrics["macro_f1"], loss_str)
+        logger.info("%s macro-F1: %.4f | %s Loss: %s", evaluation_split, metrics["macro_f1"], evaluation_split, loss_str)
 
     proportions = ", ".join(
         f"{label}: {metrics['true_distribution'][label]['ratio'] * 100:.2f}%"
         for label in (str(l) for l in metrics["labels"])
     )
-    logger.info("[%s] True label proportion (Test set): %s", model_label, proportions)
+    logger.info("[%s] True label proportion (%s set): %s", model_label, evaluation_split, proportions)
     logger.info("🎉 %s task evaluation complete. Artifacts saved to: %s", kind, save_dir)

@@ -383,4 +383,13 @@ DirectionModel = TrainConfig(
     train_task=TrainTask.DIRECTION,
     stride=2,
 )
-SingleModelConfig = DirectionModel
+
+SingleModelLogistic = TrainConfig(
+    model_cfg=XGBoostConfig(seq_len=32 , xgb_depth = 6, xgb_estimators =200, model_version=1,
+                             learning_rate=0.02,subsample=0.8, colsample_bytree=0.8, reg_lambda=10, 
+                              reg_alpha=0,min_child_weight = 2 ),
+    feature_conf_list=feature.FEATURE_LIST_CRYPTOCURRENCY,
+    train_task=TrainTask.DIRECT_3CLASS,
+    stride=2,
+)
+SingleModelConfig = SingleModelLogistic

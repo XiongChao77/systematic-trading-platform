@@ -314,6 +314,8 @@ def _prediction_cache_path(
         "schema": _PREDICTION_CACHE_SCHEMA,
         "period": period,
         "symbol": data_config.symbol,
+        "backtest_start": data_config.backtest_start,
+        "backtest_end": data_config.backtest_end,
         "prep_output_dir": os.path.abspath(data_config.prep_output_dir),
         "train_output_dir": os.path.abspath(train_output_dir),
         "sources": signatures,
@@ -588,6 +590,22 @@ def _prediction_inputs(data_config: ModelDataConfig, period: str):
     target_symbol = _resolve_target_symbol(data_config, pre_para)
     frame = _load_model_period_frame(data_config, period, symbol=target_symbol).copy()
     frame["open_time_date_utc"] = pd.to_datetime(frame["open_time_date_utc"], utc=True)
+    bounds = {}
+    for name in ("backtest_start", "backtest_end"):
+        value = getattr(data_config, name)
+        if value is not None:
+            stamp = pd.Timestamp(value)
+            if pd.isna(stamp):
+                raise ValueError(f"Invalid {name}")
+            bounds[name] = stamp.tz_localize("UTC") if stamp.tzinfo is None else stamp.tz_convert("UTC")
+    if len(bounds) == 2 and bounds["backtest_start"] >= bounds["backtest_end"]:
+        raise ValueError("backtest_start must precede backtest_end")
+    if "backtest_start" in bounds:
+        frame = frame.loc[frame["open_time_date_utc"] >= bounds["backtest_start"]]
+    if "backtest_end" in bounds:
+        frame = frame.loc[frame["open_time_date_utc"] < bounds["backtest_end"]]
+    if frame.empty:
+        raise ValueError("No market data in the requested backtest interval")
     train_output_dir = data_config.train_output_dir
     if not os.path.isabs(train_output_dir):
         train_output_dir = os.path.join(PROJECT_DIR, train_output_dir)
@@ -3090,9 +3108,19 @@ def generate_backtest_report(
         identity_train = (training_identity(data_config.train_output_dir, asdict(train_cfg))
                           if isinstance(data_config, ModelDataConfig) else asdict(train_cfg))
         params_snapshot["training_identity"] = identity_train
+        simulation_parameters = {
+            "strategy_config": strategy_config_to_dict(strategy_config),
+            "broker_config": asdict(broker_config),
+        }
+        if isinstance(data_config, ModelDataConfig):
+            simulation_parameters.update({
+                name: getattr(data_config, name)
+                for name in ("backtest_start", "backtest_end")
+                if getattr(data_config, name) is not None
+            })
         task_identity = TaskIdentity.from_params(
             prep=asdict(pre_para), train=identity_train,
-            sim={"strategy_config": strategy_config_to_dict(strategy_config), "broker_config": asdict(broker_config)},
+            sim=simulation_parameters,
         )
         params_hash = (
             task_identity.full_hash
