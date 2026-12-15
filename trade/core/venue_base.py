@@ -258,7 +258,7 @@ class VenueBase:
             orders=orders,
         )
 
-    def _execute_close(self, action, position, submit_close):
+    def _execute_close(self, action, position, submit_close, *, pass_quote=False):
         if position.dir not in {PositionDir.POSITIVE, PositionDir.NEGATIVE}:
             return None
         side = "sell" if position.dir == PositionDir.POSITIVE else "buy"
@@ -268,14 +268,19 @@ class VenueBase:
             else abs(float(position.size))
         )
         submitted_quantity = self.normalize_order_quantity(requested_quantity)
-        quote = self._quote_snapshot()
-        quote_at_utc = datetime.now(UTC)
+        try:
+            quote = self._quote_snapshot()
+        except Exception:
+            if not pass_quote:
+                raise
+            quote = None
+        quote_at_utc = datetime.now(UTC) if quote else None
         execution_id = uuid.uuid4().hex
         submitted_at_utc = datetime.now(UTC)
-        result = submit_close(
-            size=submitted_quantity,
-            execution_id=execution_id,
-        )
+        close_args = {"size": submitted_quantity, "execution_id": execution_id}
+        if pass_quote:
+            close_args["quote"] = quote
+        result = submit_close(**close_args)
         accepted_at_utc = datetime.now(UTC)
         return self._build_execution_report(
             execution_id=execution_id,

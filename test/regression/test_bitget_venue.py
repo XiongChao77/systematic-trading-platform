@@ -13,6 +13,7 @@ import json
 
 
 import logging
+from decimal import Decimal
 
 
 from datetime import datetime, timezone
@@ -64,6 +65,11 @@ class Session:
         self.timeout_after_entry = False
         self.partial_entry = False
         self.fill_ratio = 1.0
+        self.expiry_fill_on_cancel = Decimal(0)
+        self.reject_expiry_limit = False
+        self.uncertain_expiry_limit = False
+        self.fail_flat_position_read = False
+        self.fill_expiry_limit = False
         self.contract = {
             "symbol": "BTCUSDT",
             "symbolStatus": "normal",
@@ -122,6 +128,9 @@ class Session:
                 }
             )
         if path.endswith("/position/single-position"):
+            if self.fail_flat_position_read and not self.positions:
+                self.fail_flat_position_read = False
+                raise requests.Timeout("Position read timed out")
             return Response(list(self.positions))
         if path.endswith("/market/ticker"):
             return Response(
@@ -162,11 +171,15 @@ class Session:
             )
             if self.reject_entry and not closing:
                 return Response(code="40762", message="Insufficient balance")
+            if self.reject_expiry_limit and params.get("force") == "post_only":
+                return Response(code="40815", message="Price exceeds limit")
             order_id = str(len(self.orders) + 1)
             quantity = float(params["size"])
             filled = (
                 quantity * self.fill_ratio if params["orderType"] == "market" else 0.0
             )
+            if self.fill_expiry_limit and params.get("force") == "post_only":
+                filled = quantity
             state = "filled" if filled == quantity else "canceled" if filled else "live"
             if closing:
                 position = self.positions[0]
@@ -176,6 +189,14 @@ class Session:
                     else ("sell" if position["holdSide"] == "long" else "buy")
                 )
                 assert params["side"] == expected_side
+                if self.hedge and params["orderType"] == "market":
+                    reserved = sum(
+                        float(order["size"])
+                        for order in self.orders.values()
+                        if order.get("tradeSide") == "close" and order["state"] == "live"
+                    )
+                    if reserved and quantity > float(position["total"]) - reserved:
+                        return Response(code="43023", message="Insufficient position")
                 remaining = float(position["total"]) - filled
                 self.positions = (
                     [{**position, "total": str(remaining)}] if remaining > 1e-12 else []
@@ -201,6 +222,8 @@ class Session:
                 "posSide": "long" if params["side"] == "buy" else "short",
             }
             self.orders[order_id] = order
+            if self.uncertain_expiry_limit and params.get("force") == "post_only":
+                return Response(code="40010", message="Request timed out")
             if self.timeout_after_entry and not closing:
                 raise requests.Timeout("Read timeout")
             return Response({"orderId": order_id, "clientOid": params["clientOid"]})
@@ -254,6 +277,11 @@ class Session:
                 if order["clientOid"] == params.get("clientOid") or order[
                     "orderId"
                 ] == params.get("orderId"):
+                    if order.get("force") == "post_only" and self.expiry_fill_on_cancel:
+                        position = self.positions[0]
+                        remaining = Decimal(position["total"]) - self.expiry_fill_on_cancel
+                        self.positions = [{**position, "total": str(remaining)}]
+                        order["baseVolume"] = str(self.expiry_fill_on_cancel)
                     order["state"] = "canceled"
             return Response({"orderId": params.get("orderId")})
         raise AssertionError(f"Unexpected request: {method} {path}")
@@ -300,28 +328,82 @@ def venue_factory(credentials, monkeypatch):
 
 @pytest.mark.parametrize("hedge", [False, True])
 @pytest.mark.parametrize("is_buy", [False, True])
-def test_entry_protection_and_close_in_both_modes(venue_factory, hedge, is_buy):
+@pytest.mark.parametrize(
+    "fill_ratio,expiry_outcome",
+    [(0.5, "partial"), (1.0, "unfilled"), (1.0, "rejected"), (1.0, "uncertain"),
+     (1.0, "filled"), (1.0, "position_unconfirmed")],
+)
+def test_entry_protection_and_close_in_both_modes(venue_factory, hedge, is_buy, fill_ratio, expiry_outcome, caplog):
     session = Session(hedge=hedge)
+    session.fill_ratio = fill_ratio
     venue = venue_factory(session)
     result = venue.submit_order(0.0109, is_buy, 0.01, 0.02, execution_id="entry")
-    assert result["baseVolume"] == "0.01"
+    assert float(result["baseVolume"]) == pytest.approx(0.01 * fill_ratio)
     assert session.plans[0]["planType"] == "pos_loss"
     assert session.plans[0]["executePrice"] == "0"
     assert "size" not in session.plans[0]
-    assert session.plans[1]["planType"] == "pos_profit"
-    assert "size" not in session.plans[1]
-    assert session.plans[1]["executePrice"] == session.plans[1]["triggerPrice"]
+    assert len(session.plans) == 1
+    take_profit = session.orders["2"]
+    assert take_profit["orderType"] == "limit"
+    assert take_profit["force"] == "gtc"
+    assert take_profit["price"] == str(61302 if is_buy else 58898)
+    assert take_profit["size"] == result["baseVolume"]
+    assert take_profit["state"] == "live"
+    assert take_profit["side"] == ("buy" if is_buy == hedge else "sell")
+    assert take_profit.get("tradeSide") == ("close" if hedge else None)
+    assert take_profit.get("reduceOnly") == (None if hedge else "YES")
+    assert venue._dashboard_position(include_protection=True).take_profit_price == float(take_profit["price"])
     assert session.plans[0]["triggerPrice"] == str(59499 if is_buy else 60701)
     expected_hold = (
         ("long" if is_buy else "short") if hedge else ("buy" if is_buy else "sell")
     )
     assert all(order["holdSide"] == expected_hold for order in session.plans)
-    venue.close_position()
+    session.fill_ratio = 1.0
+    session.expiry_fill_on_cancel = Decimal("0.002") if expiry_outcome == "partial" else Decimal(0)
+    session.reject_expiry_limit = expiry_outcome == "rejected"
+    session.uncertain_expiry_limit = expiry_outcome == "uncertain"
+    session.fill_expiry_limit = expiry_outcome == "filled"
+    session.fail_flat_position_read = expiry_outcome == "position_unconfirmed"
+    venue.EXPIRY_LIMIT_WAIT_SECONDS = 0
+    first_exit_call = len(session.calls)
+    report = venue.execute_action(TradeIntent(ActionType.CLOSE, reason="fixed_hold_expired"))
+    assert report.status == "filled"
+    assert report.filled_quantity == pytest.approx(float(result["baseVolume"]))
+    exit_calls = session.calls[first_exit_call:]
+    assert sum(path.endswith("/market/ticker") for _, path, *_ in exit_calls) == 1
+    if expiry_outcome == "filled":
+        assert [order.order_id for order in report.orders] == ["3"]
+        assert session.orders["3"]["force"] == "post_only"
+        assert sum(path.endswith("/position/single-position") for _, path, *_ in exit_calls) == 3
+    elif expiry_outcome == "rejected":
+        assert [order.order_id for order in report.orders] == ["3"]
+        assert not any(
+            path.endswith("/order/detail") and "-expiry-" in str(params.get("clientOid", ""))
+            for _, path, params, *_ in session.calls[first_exit_call:]
+        )
+    else:
+        assert [order.order_id for order in report.orders] == ["3", "4"]
+        assert report.orders[0].status == "cancelled"
+        assert session.orders["3"]["force"] == "post_only"
+        if expiry_outcome == "uncertain":
+            assert any(
+                path.endswith("/order/detail") and params.get("clientOid") == session.orders["3"]["clientOid"]
+                for _, path, params, *_ in session.calls[first_exit_call:]
+            )
+
+    if expiry_outcome != "filled":
+        market_exit = session.orders[report.orders[-1].order_id]
+        assert market_exit["orderType"] == "market"
+        assert Decimal(market_exit["size"]) == Decimal(result["baseVolume"]) - session.expiry_fill_on_cancel
+    if expiry_outcome == "position_unconfirmed":
+        assert "remaining=unconfirmed" in caplog.text
     assert session.positions == []
     assert session.plans == []
     assert not any(call[1].endswith("/cancel-plan-order") for call in session.calls)
-    assert session.orders["2"].get("tradeSide") == ("close" if hedge else None)
-    assert session.orders["2"].get("reduceOnly") == (None if hedge else "YES")
+    assert take_profit["state"] == "canceled"
+    for order in report.orders:
+        assert session.orders[order.order_id].get("tradeSide") == ("close" if hedge else None)
+        assert session.orders[order.order_id].get("reduceOnly") == (None if hedge else "YES")
 
 
 def test_execution_report_and_reconciliation(venue_factory):

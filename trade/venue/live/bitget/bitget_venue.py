@@ -31,15 +31,16 @@ from trade.core.dashboard_base import (
     collect_dashboard,
 )
 from trade.core.execution import ExecutionEvent, ExecutionFill, ExecutionOrder
-from trade.core.protocol import OrderType, PositionDir, PositionView
+from trade.core.protocol import ActionType, OrderType, PositionDir, PositionView
 from trade.core.venue_base import VenueBase
 
 
 class BitgetAPIError(RuntimeError):
-    """An exchange rejection with a safe, inspectable error code."""
+    """An unsuccessful exchange response with safe, inspectable metadata."""
 
-    def __init__(self, path: str, code: str, message: str):
+    def __init__(self, path: str, code: str, message: str, *, http_status: int):
         self.code = code
+        self.http_status = http_status
         super().__init__(
             f"Bitget request failed for {path}: code={code}, message={message}"
         )
@@ -54,12 +55,14 @@ class BitgetVenue(VenueBase, AccountDashboard):
     MARGIN_COIN = "USDT"
     PAGE_SIZE = 100
     ORDER_WAIT_SECONDS = 5.0
+    EXPIRY_LIMIT_WAIT_SECONDS = 5.0
     ORDER_POLL_SECONDS = 0.2
     REQUEST_INTERVAL_SECONDS = 0.11
     USER_STREAM_RECONNECT_SECONDS = 5.0
     USER_STREAM_PING_SECONDS = 25.0
     USER_STREAM_PONG_TIMEOUT_SECONDS = 55.0
     RECONCILIATION_INTERVAL_SECONDS = 60.0
+    UNCERTAIN_ORDER_CODES = {"40010", "40015", "40725", "40808", "45001", "50060"}
     TERMINAL_STATES = {"filled", "canceled", "cancelled", "rejected", "expired"}
 
     def __init__(
@@ -222,6 +225,7 @@ class BitgetVenue(VenueBase, AccountDashboard):
                 path,
                 str(result.get("code", response.status_code)),
                 self._redact(result.get("msg", "Request rejected")),
+                http_status=response.status_code,
             )
         if "data" not in result:
             raise RuntimeError(f"Bitget response has no data for {path}")
@@ -323,7 +327,7 @@ class BitgetVenue(VenueBase, AccountDashboard):
         return next(
             (
                 action
-                for action in ("open", "close", "sl", "tp")
+                for action in ("open", "close", "expiry", "sl", "tp")
                 if client_id.startswith(self._client_order_prefix(action))
             ),
             None,
@@ -517,43 +521,55 @@ class BitgetVenue(VenueBase, AccountDashboard):
             client_id = self._protective_clients_by_order_id.get(str(order.get("orderId")))
         return {**order, "clientOid": client_id} if client_id else order
 
-    def _cancel_triggered_protective_orders(self) -> None:
-        """Release positions reserved by triggered take-profit limit orders."""
-        pending = list(
+    def _pending_orders(self) -> list[dict]:
+        return list(
             self._pages(
                 "/api/v2/mix/order/orders-pending",
                 self._symbol_params(),
                 "entrustedList",
             )
         )
-        if not pending:
-            return
-        self._restore_triggered_order_owners()
-        for raw_order in pending:
-            order = self._attribute_order(raw_order)
-            if self._order_action(str(order.get("clientOid") or "")) not in {
-                "sl",
-                "tp",
-            }:
-                continue
+
+    def _cancel_order(self, order: dict) -> dict:
+        identifier = (
+            {"orderId": str(order["orderId"])} if order.get("orderId")
+            else {"clientOid": order["clientOid"]}
+        )
+        try:
             self._request(
                 "POST",
                 "/api/v2/mix/order/cancel-order",
-                self._symbol_params(
-                    marginCoin=self.MARGIN_COIN, orderId=str(order["orderId"])
-                ),
+                self._symbol_params(marginCoin=self.MARGIN_COIN, **identifier),
                 signed=True,
             )
-            self._wait_for_order(order)
+        except RuntimeError:
+            # A fill or lost acknowledgement can race the cancellation request.
+            detail = self._order_detail(order)
+            if detail.get("state") not in self.TERMINAL_STATES:
+                raise
+            return {**order, **detail}
+        return self._wait_for_order(order)
+
+    def _cancel_protective_limit_orders(self) -> None:
+        pending = self._pending_orders()
+        if any(not self._order_action(str(order.get("clientOid") or "")) for order in pending):
+            self._restore_triggered_order_owners()
+        for order in pending:
+            client_id = str(self._attribute_order(order).get("clientOid") or "")
+            if self._order_action(client_id) in {"sl", "tp", "expiry"}:
+                self._cancel_order(order)
 
     def _assert_no_open_orders(self) -> None:
-        regular = list(
-            self._pages(
-                "/api/v2/mix/order/orders-pending",
-                self._symbol_params(),
-                "entrustedList",
-            )
-        )
+        regular = self._pending_orders()
+        stale_exits = [
+            order for order in regular
+            if self._order_action(str(order.get("clientOid") or "")) in {"tp", "expiry"}
+        ]
+        # Entry has already confirmed there is no position to protect.
+        for order in stale_exits:
+            self._cancel_order(order)
+        if stale_exits:
+            regular = self._pending_orders()
         plans = [
             row
             for kind in ("profit_loss", "normal_plan", "track_plan")
@@ -598,6 +614,14 @@ class BitgetVenue(VenueBase, AccountDashboard):
         mark = self._positive(position["markPrice"], "mark price")
         pnl = float(position["unrealizedPL"])
         sl, tp = (self._protective_price("sl"), self._protective_price("tp")) if include_protection else (None, None)
+        if include_protection and tp is None:
+            prices = {
+                float(order["price"])
+                for order in self._pending_orders()
+                if self._order_action(str(order.get("clientOid") or "")) == "tp"
+            }
+            if len(prices) == 1:
+                tp = prices.pop()
         liquidation = float(position.get("liquidationPrice") or 0)
         return AccountPosition(
             symbol=self.symbol,
@@ -687,14 +711,14 @@ class BitgetVenue(VenueBase, AccountDashboard):
             raise ValueError("Bitget trigger price rounded to zero")
         return self._decimal_string(rounded)
 
-    def _place_protection(self, action, trigger, is_buy, execution_id):
-        client_id = self._new_client_order_id(action, execution_id)
+    def _place_stop_loss(self, trigger, is_buy, execution_id):
+        client_id = self._new_client_order_id("sl", execution_id)
         params = self._symbol_params(
             marginCoin=self.MARGIN_COIN,
-            planType="pos_loss" if action == "sl" else "pos_profit",
+            planType="pos_loss",
             triggerPrice=trigger,
             triggerType="mark_price",
-            executePrice="0" if action == "sl" else trigger,
+            executePrice="0",
             holdSide=(
                 ("long" if is_buy else "short")
                 if self.hedge_mode
@@ -710,6 +734,24 @@ class BitgetVenue(VenueBase, AccountDashboard):
         with self._state_lock:
             self._protection_version += 1
             self._protective_orders[str(data["orderId"])] = {**params, **data}
+
+    def _close_order_side(self, is_long: bool) -> dict[str, str]:
+        if self.hedge_mode:
+            return {"side": "buy" if is_long else "sell", "tradeSide": "close"}
+        return {"side": "sell" if is_long else "buy", "reduceOnly": "YES"}
+
+    def _place_take_profit(self, quantity, price, is_long, execution_id):
+        params = self._symbol_params(
+            marginCoin=self.MARGIN_COIN,
+            marginMode=self.margin_mode,
+            size=self._decimal_string(quantity),
+            price=price,
+            force="gtc",
+            orderType="limit",
+            clientOid=self._new_client_order_id("tp", execution_id),
+            **self._close_order_side(is_long),
+        )
+        self._place_order(params, wait=False)
 
     def submit_order(
         self,
@@ -743,6 +785,8 @@ class BitgetVenue(VenueBase, AccountDashboard):
         )
         if quantity > maximum:
             raise ValueError("Bitget order quantity exceeds the contract maximum")
+        if take_profit_pct and quantity > self.maximum_limit_quantity:
+            raise ValueError("Bitget take-profit quantity exceeds the contract maximum")
         reference = (
             self._latest_price() if price is None else float(self._trigger_price(price))
         )
@@ -784,19 +828,13 @@ class BitgetVenue(VenueBase, AccountDashboard):
             executed_price = self._positive(
                 result["priceAvg"], "average fill price"
             )
-            for action, pct, direction in (
-                ("sl", stop_loss_pct, -1 if is_buy else 1),
-                ("tp", take_profit_pct, 1 if is_buy else -1),
-            ):
-                if pct:
-                    self._place_protection(
-                        action,
-                        self._trigger_price(
-                            executed_price * (1 + direction * float(pct))
-                        ),
-                        is_buy,
-                        execution_id,
-                    )
+            direction = 1 if is_buy else -1
+            if stop_loss_pct:
+                stop_price = self._trigger_price(executed_price * (1 - direction * float(stop_loss_pct)))
+                self._place_stop_loss(stop_price, is_buy, execution_id)
+            if take_profit_pct:
+                target_price = self._trigger_price(executed_price * (1 + direction * float(take_profit_pct)))
+                self._place_take_profit(filled, target_price, is_buy, execution_id)
             return result
         except Exception:
             self.logger.error(
@@ -813,42 +851,158 @@ class BitgetVenue(VenueBase, AccountDashboard):
                 ) from cleanup_error
             raise
 
-    def close_position(self, size=None, execution_id=None):
-        self._require_writable()
-        if size is not None:
-            self._positive(size, "close quantity")
-        position = self._position()
-        if position is None:
-            return None
-        self._load_account_mode()
-        self._cancel_triggered_protective_orders()
-        # A triggered protection may have filled while its cancellation was in flight.
-        position = self._position()
-        if position is None:
-            return None
+    def execute_action(self, action):
+        if action.action == ActionType.CLOSE and action.reason == "fixed_hold_expired":
+            return self._execute_close(
+                action, self.get_current_state(), self._close_expired_position,
+                pass_quote=True,
+            )
+        return super().execute_action(action)
+
+    def _close_quantity(self, position, size):
         available = Decimal(str(position["total"]))
-        quantity = self._floor_to_step(
+        return self._floor_to_step(
             available if size is None else min(available, Decimal(str(size))),
             self.quantity_step,
         )
+
+    def _market_close(self, position, quantity, execution_id):
         if quantity <= 0 or quantity > self.maximum_market_quantity:
             raise ValueError("Bitget close quantity is outside the contract limits")
-        is_long = position["holdSide"] == "long"
         params = self._symbol_params(
             marginCoin=self.MARGIN_COIN,
             marginMode=position["marginMode"],
             size=self._decimal_string(quantity),
             orderType="market",
             clientOid=self._new_client_order_id("close", execution_id),
+            **self._close_order_side(position["holdSide"] == "long"),
         )
-        if self.hedge_mode:
-            params.update(side="buy" if is_long else "sell", tradeSide="close")
-        else:
-            params.update(side="sell" if is_long else "buy", reduceOnly="YES")
         result = self._place_order(params, wait=True)
         if float(result.get("baseVolume") or 0) <= 0:
             raise RuntimeError("Bitget close completed without a fill")
         return result
+
+    def close_position(self, size=None, execution_id=None):
+        self._require_writable()
+        if size is not None:
+            self._positive(size, "close quantity")
+        self._load_account_mode()
+        self._cancel_protective_limit_orders()
+        position = self._position()
+        if position is None:
+            return None
+        return self._market_close(position, self._close_quantity(position, size), execution_id)
+
+    def _try_expiry_limit(self, position, quantity, execution_id, quote):
+        is_long = position["holdSide"] == "long"
+        bid, ask, _ = quote
+        price = self._trigger_price(ask if is_long else bid)
+
+        client_id = self._new_client_order_id("expiry", execution_id)
+        params = self._symbol_params(
+            marginCoin=self.MARGIN_COIN,
+            marginMode=position["marginMode"],
+            size=self._decimal_string(quantity),
+            orderType="limit",
+            force="post_only",
+            price=price,
+            clientOid=client_id,
+            **self._close_order_side(is_long),
+        )
+        self.logger.info(
+            "Bitget expiry limit submission | execution_id=%s client_order_id=%s quantity=%s price=%s",
+            execution_id, client_id, quantity, price,
+        )
+        try:
+            order = self._place_order(params, wait=False)
+        except RuntimeError as exc:
+            self.logger.warning(
+                "Bitget expiry limit submission error | execution_id=%s client_order_id=%s error=%s",
+                execution_id, client_id, self._redact(exc),
+            )
+            if (
+                isinstance(exc, BitgetAPIError)
+                and 200 <= exc.http_status < 500 and exc.http_status != 408
+                and len(exc.code) == 5 and exc.code.isdecimal() and exc.code != "00000"
+                and exc.code not in self.UNCERTAIN_ORDER_CODES
+            ):
+                return None
+
+            # A timeout or service error can still leave a live order.
+            order = {"clientOid": client_id, **self._order_detail({"clientOid": client_id})}
+
+        deadline = time.monotonic() + self.EXPIRY_LIMIT_WAIT_SECONDS
+        while True:
+            try:
+                detail = {**order, **self._order_detail(order)}
+            except RuntimeError:
+                return self._cancel_order(order)
+            if detail.get("state") in self.TERMINAL_STATES:
+                return detail
+            wait = deadline - time.monotonic()
+            if wait <= 0:
+                return self._cancel_order(detail)
+            time.sleep(min(wait, self.ORDER_POLL_SECONDS))
+
+    def _close_expired_position(self, size, execution_id, *, quote):
+        self._require_writable()
+        self._load_account_mode()
+        self._cancel_protective_limit_orders()
+        position = self._position()
+        if position is None:
+            return None
+
+        quantity = self._close_quantity(position, size)
+        if quantity <= 0 or quantity > self.maximum_market_quantity:
+            raise ValueError("Bitget expiry close quantity is outside the contract limits")
+
+        orders = []
+        remaining_target = quantity
+        limit_fill = Decimal(0)
+        market_fill = Decimal(0)
+        if quote is not None and quantity <= self.maximum_limit_quantity:
+            limit = self._try_expiry_limit(position, quantity, execution_id, quote)
+            if limit is not None:
+                orders.append(limit)
+                limit_fill = Decimal(str(limit.get("baseVolume") or "0"))
+                remaining_target -= limit_fill
+                self.logger.info(
+                    "Bitget expiry limit terminal | execution_id=%s order_id=%s state=%s filled=%s",
+                    execution_id, limit.get("orderId"), limit.get("state"), limit_fill,
+                )
+
+        remaining = self._position()
+        if remaining and remaining["holdSide"] != position["holdSide"]:
+            raise RuntimeError("Bitget position changed direction during expiry close")
+
+        final_quantity = Decimal(str(remaining["total"])) if remaining else Decimal(0)
+        if remaining and remaining_target > 0:
+            residual = self._close_quantity(remaining, remaining_target)
+            if residual > 0:
+                self.logger.info(
+                    "Bitget expiry market fallback | execution_id=%s limit_filled=%s quantity=%s",
+                    execution_id, limit_fill, residual,
+                )
+                market = self._market_close(remaining, residual, execution_id)
+                orders.append(market)
+                market_fill = Decimal(str(market.get("baseVolume") or "0"))
+                try:
+                    final_position = self._position()
+                    final_quantity = Decimal(str(final_position["total"])) if final_position else Decimal(0)
+                except (RuntimeError, ValueError) as exc:
+                    final_quantity = None
+                    self.logger.warning(
+                        "Bitget expiry position check failed | execution_id=%s error=%s",
+                        execution_id, self._redact(exc),
+                    )
+
+        self.logger.log(
+            logging.INFO if final_quantity == 0 else logging.WARNING,
+            "Bitget expiry close result | execution_id=%s requested=%s limit_filled=%s market_filled=%s remaining=%s",
+            execution_id, quantity, limit_fill, market_fill,
+            "unconfirmed" if final_quantity is None else final_quantity,
+        )
+        return orders
 
     @staticmethod
     def _status(raw: str) -> str:
@@ -857,6 +1011,12 @@ class BitgetVenue(VenueBase, AccountDashboard):
         )
 
     def _execution_orders(self, result, *, submitted_quantity, is_buy):
+        if isinstance(result, list):
+            return tuple(
+                order
+                for child in result
+                for order in self._execution_orders(child, submitted_quantity=submitted_quantity, is_buy=is_buy)
+            )
         if not isinstance(result, dict):
             return ()
         return (
@@ -881,6 +1041,8 @@ class BitgetVenue(VenueBase, AccountDashboard):
         )
 
     def _execution_fills(self, result, *, is_buy):
+        if isinstance(result, list):
+            return tuple(fill for child in result for fill in self._execution_fills(child, is_buy=is_buy))
         if not isinstance(result, dict):
             return ()
         client_id = str(result.get("clientOid") or "")
