@@ -34,6 +34,7 @@ import pandas as pd
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from data_process import common
+from data_process import label as labeling
 from trade.sim import martingale_backtest as mb
 from trade.sim import martingale_filters as mf
 from trade.sim import martingale_scan as ms
@@ -259,7 +260,7 @@ def main(argv=None) -> int:
     main_interval_ms = int(np.median(np.diff(bars.time)) / np.timedelta64(1, "ms"))
     fine_interval_ms = common.get_interval_ms(intrabar or "1m")
     bars.intrabar_step_ms = fine_interval_ms
-    bars.agg_trade_prices = common.AggTradeResolver(main_interval_ms, fine_interval_ms)
+    bars.agg_trade_prices = labeling.AggTradeResolver(main_interval_ms, fine_interval_ms)
     bars.require_resolved_path = True
     logger.info(
         "Loaded %s bars; intrabar rows=%s",
@@ -295,7 +296,7 @@ def main(argv=None) -> int:
         side_policies = [policy for policy in policies if policy.side == side]
         side_name = "long" if side == ms.LONG else "short"
         price_params = side_policies[0].price_params
-        label_metadata[side_name] = common.martingale_metadata(bars, price_params)
+        label_metadata[side_name] = labeling.martingale_metadata(bars, price_params)
         side_price_params[side_name] = asdict(price_params)
         logger.info("Scanning shared labels for %s (%s starts)", side_name, len(bars))
         started = time.perf_counter()

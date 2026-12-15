@@ -12,6 +12,7 @@ if PROJECT_DIR not in sys.path:
     sys.path.insert(0, PROJECT_DIR)
 
 from data_process import common, preparation
+from data_process.features import feature
 from model.train import train_windows
 from model.train_config import (
     RidgeRegressionConfig,
@@ -108,7 +109,7 @@ def main():
     data_dir = args.prep_output_dir or os.path.join(output_dir, "data")
     if not args.prep_output_dir:
         preparation.main(
-            logger, common.FEATURE_GROUP_LIST, [], para=params, prep_output_dir=data_dir,
+            logger, feature.FEATURE_GROUP_LIST, [], para=params, prep_output_dir=data_dir,
             split_time=args.split_time, start_time=args.start_time, end_time=args.end_time,
         )
     manifest = train_windows(

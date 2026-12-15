@@ -16,7 +16,8 @@ import numpy as np
 import pandas as pd
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
-from data_process import common, feature
+from data_process import common
+from data_process.features import feature
 
 
 LOGGER = logging.getLogger("strategy_center.labels")

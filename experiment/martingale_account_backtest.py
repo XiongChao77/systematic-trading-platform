@@ -31,6 +31,7 @@ import pandas as pd
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from data_process import common
+from data_process import label as labeling
 from trade.sim import martingale_backtest as mb
 from trade.sim import martingale_filters as mf
 from trade.sim import martingale_scan as ms
@@ -136,7 +137,7 @@ def run_cycle(bars, index: int, side: str, layers: int, balance: float, args, po
     if label is None:
         if hasattr(resolver, "failures"):
             resolver.failures.clear()
-        label = common.martingale_label(
+        label = labeling.martingale_label(
             bars, index, price_params, path_policy=getattr(args, "path_policy", "fixed")
         )
     if label.status in ("invalid", "ambiguous"):
@@ -420,7 +421,7 @@ def precompute_cycles(bars, gate, side: str, args):
             continue
         if hasattr(getattr(bars, "agg_trade_prices", None), "failures"):
             bars.agg_trade_prices.failures.clear()
-        label = common.martingale_label(
+        label = labeling.martingale_label(
             bars, index, price_params, path_policy=getattr(args, "path_policy", "fixed")
         )
         if label.status in ("invalid", "ambiguous"):
@@ -938,7 +939,7 @@ def dp_cycle(bars, start_index: int, layers: int, args, side: str, policy=None, 
         if finer is not None and len(finer):
             finer = np.asarray(finer)
             row = (bars.open[t], bars.high[t], bars.low[t], bars.close[t])
-            valid = (all(common._martingale_valid_row(r) for r in finer)
+            valid = (all(labeling._martingale_valid_row(r) for r in finer)
                      and np.allclose([finer[0, 0], finer[:, 1].max(), finer[:, 2].min(), finer[-1, 3]], row,
                                      rtol=1e-9, atol=1e-12))
         if valid:
@@ -1042,7 +1043,7 @@ def count_ambiguous(bars, gate, args) -> None:
             layers: dict(tp=0, stop=0, ambiguous=0, invalid=0, unresolved=0) for layers in args.layers
         }
         for index in picks:
-            label = common.martingale_label(bars, int(index), price_params, path_policy="strict")
+            label = labeling.martingale_label(bars, int(index), price_params, path_policy="strict")
             if label.status in ("ambiguous", "invalid"):
                 for count in counters.values():
                     count[label.status] += 1
@@ -1206,7 +1207,7 @@ def main() -> None:
     fine_interval_ms = common.get_interval_ms(args.intrabar_interval)
     bars.intrabar_step_ms = fine_interval_ms
     bars.agg_trade_prices = WarningAggTradeResolver(
-        common.AggTradeResolver(main_interval_ms, fine_interval_ms)
+        labeling.AggTradeResolver(main_interval_ms, fine_interval_ms)
     )
     bars.require_resolved_path = False
     condition_fields = {

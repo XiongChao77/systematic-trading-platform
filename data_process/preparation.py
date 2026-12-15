@@ -7,7 +7,8 @@ from dataclasses import asdict, replace
 current_work_dir = os.path.dirname(__file__)
 sys.path.append(os.path.join(current_work_dir,'..'))
 from data_process import common
-from data_process import feature
+from data_process import label as labeling
+from data_process.features import feature
 from data_process import config
 from data_process.utils import param_hash
 from analyse import volatility_prediction_heatmap
@@ -131,7 +132,7 @@ def _prepare_multiasset(logger, feature_group_list, feature_conf_list, para,
     return manifest
 
 
-def main(logger:logging.Logger, feature_group_list = common.FEATURE_GROUP_LIST,feature_conf_list=[],para: common.PreparationConfig = common.BaseDefine(), prep_output_dir =common.DATA_OUT_DIR,
+def main(logger:logging.Logger, feature_group_list = feature.FEATURE_GROUP_LIST,feature_conf_list=[],para: common.PreparationConfig = common.BaseDefine(), prep_output_dir =common.DATA_OUT_DIR,
          split_time=None, start_time=None, end_time=None):
     if isinstance(para, common.MartingaleDefine):
         para = replace(para, intrabar_interval=para.resolve_tbm_intrabar_interval())
@@ -185,35 +186,28 @@ def main(logger:logging.Logger, feature_group_list = common.FEATURE_GROUP_LIST,f
                     else pd.to_datetime(split_time, utc=True))
         df = df.loc[df['open_time_date_utc'] >= start_ts].sort_values('open_time_date_utc').reset_index(drop=True)
         logger.info("PURE_BINARY data window: %s -> %s; backtest starts at %s", start_ts, latest_time, split_ts)
-    # 3. Pass interval_ms to label logic so it can adapt its volatility window to the real time span.
     label_col = 'label'
-    if para.market_category == 'Forex':
-        df = common.attach_attr(df, feature_group_list , feature_conf_list, para)
-    else:
-        df = common.attach_attr(df, feature_group_list , feature_conf_list, para)
-    # common.print_zret_statistics(df)
+    df = feature.FeatureFactory(interval_ms, feature_group_list, feature_conf_list).generate(df)
+    # labeling.print_zret_statistics(df)
     # Label the complete selected history before splitting; events may occur in the backtest period.
-    df = common.attach_label(df, para=para, label_col=label_col, intrabar_df=intrabar_df)
+    df = labeling.attach_label(df, para=para, label_col=label_col, intrabar_df=intrabar_df)
     del intrabar_df
     if para.label_type == "TBM" and not is_pure_binary:
-        common.log_tbm_reach_time_percentiles(df, logger)
-        df.drop(columns=list(common.TBM_REACH_TIME_COLUMNS.values()), inplace=True)
+        labeling.log_tbm_reach_time_percentiles(df, logger)
+        df.drop(columns=list(labeling.TBM_REACH_TIME_COLUMNS.values()), inplace=True)
     if not is_martingale and "expected_vol" in df.columns:
         plot_path = os.path.join(
             prep_output_dir,
             "label_proportion_by_expected_vol.png",
         )
-        common.plot_label_proportions_by_expected_vol(
+        labeling.plot_label_proportions_by_expected_vol(
             df,
             output_path=plot_path,
             label_col=label_col,
             bins=200,
         )
         logger.info("📈 Label proportions by expected_vol saved to: %s", plot_path)
-    # common.print_label_performance_stats(df, para)
-    # # common.attach_macd_event_lifecycle_label(df, interval_ms=interval_ms)
-    # # common.attach_boll_event_lifecycle_label(df, interval_ms=interval_ms)
-    # # common.attach_sma_7_25_crossover_label(df, interval_ms=interval_ms)
+    # labeling.print_label_performance_stats(df, para)
 
     # ---------------- Summary statistics ----------------
     # ---------------- Summary statistics ----------------
@@ -235,7 +229,7 @@ def main(logger:logging.Logger, feature_group_list = common.FEATURE_GROUP_LIST,f
         logger.info("Thresholds are saved in columns: 'threshold_long' and 'threshold_short'")
         logger.info(f"Long threshold range: Min={df['threshold_long'].min():.4f}, Max={df['threshold_long'].max():.4f}, Mean={df['threshold_long'].mean():.4f}")
         logger.info(f"Short threshold range: Min={df['threshold_short'].min():.4f}, Max={df['threshold_short'].max():.4f}, Mean={df['threshold_short'].mean():.4f}")
-        common.log_threshold_percentiles(df, logger)
+        labeling.log_threshold_percentiles(df, logger)
 
     for label_val, cnt in counts.items():
         if is_martingale:
@@ -344,6 +338,6 @@ if __name__ == "__main__":
         feature_conf_list = feature.FEATURE_LIST_COMMODITY
     else:
         feature_conf_list = []
-    main(logger,common.FEATURE_GROUP_LIST, para= pare_para)
+    main(logger,feature.FEATURE_GROUP_LIST, para= pare_para)
     # volatility_prediction_heatmap.main(pare_para=pare_para,logger=logger,)
     # volatility_prediction_heatmap.plot_price_and_volatility(pare_para,[10,20,40,80,160],output_path=None,logger=None)

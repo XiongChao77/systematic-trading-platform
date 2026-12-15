@@ -38,6 +38,7 @@ def externalize_report_scripts(report_dir: Path) -> None:
 
 def validate_scan_sources(bars, sources):
     from data_process import common
+    from data_process import label as labeling
 
     metadata = {}
     for side, directory in sources.items():
@@ -46,7 +47,7 @@ def validate_scan_sources(bars, sources):
         if item is None or item.get("schema") != "martingale_close_cap9_v1":
             raise ValueError("Scan source must use common close-entry capped-nine labels; rerun the scan")
         params = common.MartingaleLabelParams(**item["price_parameters"])
-        current = common.martingale_metadata(bars, params)
+        current = labeling.martingale_metadata(bars, params)
         if item["main_sha256"] != current["main_sha256"]:
             raise ValueError("Scan market data fingerprint does not match report data")
         metadata[side] = item

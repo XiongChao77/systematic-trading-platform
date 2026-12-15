@@ -39,6 +39,7 @@ if PROJECT_DIR not in sys.path:
 import pandas as pd
 
 from data_process import common
+from data_process import label as labeling
 from trade.sim import martingale_backtest as mb
 from trade.sim.martingale_engine import AccountParams, MartingaleParams
 
@@ -129,7 +130,7 @@ def _init_worker(data_kwargs: dict, intrabar_interval: "str | None") -> None:
     )
     fine_interval_ms = common.get_interval_ms(intrabar_interval or "1m")
     _WORKER_BARS.intrabar_step_ms = fine_interval_ms
-    _WORKER_BARS.agg_trade_prices = common.AggTradeResolver(
+    _WORKER_BARS.agg_trade_prices = labeling.AggTradeResolver(
         main_interval_ms, fine_interval_ms
     )
 

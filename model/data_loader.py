@@ -4,6 +4,7 @@ import pandas as pd
 import torch, os, logging, hashlib
 from torch.utils.data import Dataset
 from data_process import common
+from data_process.features import feature
 
 # number_of_trades and volume are highly correlated; quote_asset_volume and volume are also highly correlated.
 # taker_buy_quote_volume--taker_buy_base_volume,
@@ -140,7 +141,7 @@ class TimeSeriesWindowDataset(torch.utils.data.Dataset):
         self.feature_cols = feature_cols  # Keep a copy of requested feature list
         self.label_col = label_col
         self.time_col = "open_time_sn"
-        self.factory = common.FeatureFactory(self.kline_interval_ms)
+        self.factory = feature.FeatureFactory(self.kline_interval_ms)
 
         validate_required_feature_columns(df, feature_cols)
         if "atr_14" in feature_cols:

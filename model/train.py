@@ -18,6 +18,7 @@ import torch
 current_work_dir = os.path.dirname(__file__)
 sys.path.append(os.path.join(current_work_dir,'..'))
 from data_process import common
+from data_process.features import feature
 from model.artifacts import save_fusion_run, save_single_run
 from model.data_loader import TimeSeriesWindowDataset
 from model.evaluator import evaluate_classification, evaluate_regression, evaluate_numeric_regression, log_evaluation_report, plot_rolling_binary_oos_curves
@@ -474,7 +475,7 @@ def _execute_windows(
         feature_names = None
         for config in configs:
             if config.feature_conf_list is None:
-                factory = common.FeatureFactory(interval_ms)
+                factory = feature.FeatureFactory(interval_ms)
                 requested = [name for name in dict.fromkeys(
                     [*factory.base_features, *factory.all_feature_list]
                 ) if name in available_features]

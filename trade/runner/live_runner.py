@@ -35,6 +35,7 @@ import threading
 current_work_dir = os.path.dirname(__file__)
 sys.path.append(os.path.join(current_work_dir, "..", ".."))
 from data_process import common
+from data_process.features import feature
 from data_process.utils import config_from_dict_train
 from model.model_loader import ModelHandler
 from trade.feed.feed_base import DataFeedBase
@@ -1090,7 +1091,7 @@ class LiveRunner:
 
     @staticmethod
     def _create_feature_generator(spec: LiveStrategySpec):
-        return common.FeatureFactory(
+        return feature.FeatureFactory(
             common.get_interval_ms(spec.base_define.interval),
             feature_conf_list=spec.train_config.feature_conf_list,
         )

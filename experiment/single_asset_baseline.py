@@ -33,6 +33,7 @@ if PROJECT_DIR not in sys.path:
     sys.path.insert(0, PROJECT_DIR)
 
 from data_process import common
+from data_process.features import feature
 from data_process import preparation
 from data_process.config import DOGE_15m_TBM
 from model.train import train_windows
@@ -98,7 +99,7 @@ def run_solo(symbol: str, *, mode: str, period: str, split_time: str, stop_on_er
         logger.info("=== [%s] Preparing data ===", tag)
         preparation.main(
             logger,
-            common.FEATURE_GROUP_LIST,
+            feature.FEATURE_GROUP_LIST,
             [],
             para=para,
             prep_output_dir=data_dir,

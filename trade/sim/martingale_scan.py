@@ -14,6 +14,7 @@ from typing import Optional, Protocol
 import numpy as np
 
 from data_process import common
+from data_process import label as labeling
 
 LONG, SHORT = 1, -1
 TAKE_PROFIT, GRID_STOP, UNRESOLVED = 0, 1, 2
@@ -229,7 +230,7 @@ class CycleOutcome:
 
 
 def project_label(
-    bars, label: common.MartingaleLabel, policy: GridPolicy
+    bars, label: labeling.MartingaleLabel, policy: GridPolicy
 ) -> Optional[CycleOutcome]:
     """Project financial fills without replaying or changing the price label."""
     if not 0 <= policy.max_layers <= 8:
@@ -296,7 +297,7 @@ def project_label(
 def simulate_cycle(
     bars, start_index: int, policy: GridPolicy
 ) -> Optional[CycleOutcome]:
-    label = common.martingale_label(bars, start_index, policy.price_params)
+    label = labeling.martingale_label(bars, start_index, policy.price_params)
     return project_label(bars, label, policy)
 
 
@@ -316,7 +317,7 @@ def _scan_chunk(bounds: tuple[int, int]) -> dict[int, list[dict]]:
     for index in range(*bounds):
         if _GLOBAL_GATE is not None and not _GLOBAL_GATE[index]:
             continue
-        label = common.martingale_label(_GLOBAL_BARS, index, price_params)
+        label = labeling.martingale_label(_GLOBAL_BARS, index, price_params)
         for policy in _GLOBAL_POLICIES:
             outcome = project_label(_GLOBAL_BARS, label, policy)
             if outcome is not None:

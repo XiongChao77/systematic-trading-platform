@@ -22,7 +22,7 @@ DATA_ROOT = (
     .resolve()
 )
 REPORT_NAME = "factor_analysis"
-FACTOR_LOGGER = logging.getLogger("data_process.analyse.factor_analysis")
+FACTOR_LOGGER = logging.getLogger("data_process.features.factor_analysis")
 _LOCK = Lock()
 _JOB: dict[str, Any] = {
     "status": "idle",
@@ -208,7 +208,7 @@ def list_datasets() -> dict[str, Any]:
 
 def _run_analysis(dataset_id: str, factors: list[str] | None) -> None:
     dataset = _dataset_path(dataset_id)
-    from data_process.analyse.factor_analysis import analyze
+    from data_process.features.factor_analysis import analyze
     from data_process.analyse.factor_dashboard import build_dashboard
 
     handler = AnalysisProgressHandler()

@@ -5,6 +5,7 @@ from sklearn.metrics import classification_report, f1_score, accuracy_score, pre
 current_work_dir = os.path.dirname(__file__) 
 sys.path.append(os.path.join(current_work_dir,'..'))
 # Import project modules
+from data_process.features import feature
 from data_process.common import *
 from model.model_factory import ModelFactory
 from model.data_loader import TimeSeriesWindowDataset
@@ -37,9 +38,9 @@ class MetaConfig:
         self.raw_config = meta.get("feature_group_list", [])
         self.feature_group_list = []
         for class_name, params in self.raw_config:
-            if class_name in globals():
-                cls = globals()[class_name] 
-                self.feature_group_list.append(FeatureContainer(cls, **params))
+            cls = getattr(feature, class_name, None)
+            if isinstance(cls, type) and issubclass(cls, feature.FeatureBase):
+                self.feature_group_list.append(feature.FeatureContainer(cls, **params))
 
 TASK_DESCRIPTION_FILENAME = "task_description.json"
 

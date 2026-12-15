@@ -2,7 +2,7 @@ import hashlib
 from dataclasses import dataclass, field
 from typing import List, Optional
 
-from data_process import feature
+from data_process.features import feature
 
 
 # ==============================================================================

@@ -12,7 +12,7 @@ from typing import Any, Dict, List
 import numpy as np
 
 from data_process import common
-from data_process import feature
+from data_process.features import feature
 from model import train_config
 from dataclasses import replace
 from data_process import config

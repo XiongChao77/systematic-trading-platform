@@ -14,6 +14,7 @@ current_work_dir = os.path.dirname(__file__)
 sys.path.append(os.path.join(current_work_dir, ".."))
 
 from data_process import common, preparation
+from data_process.features import feature
 from model import train
 
 # ==============================================================================
@@ -30,7 +31,7 @@ PENALTY_OVERFIT = 0.3           # overfitting penalty weight
 
 # 1. Identify and extract the mandatory and the optional groups
 # Origin and Candle are always kept as the semantic base
-FULL_CONFIG = common.FEATURE_GROUP_LIST
+FULL_CONFIG = feature.FEATURE_GROUP_LIST
 MANDATORY_CONFIG = [item for item in FULL_CONFIG if item[0].__name__ in ["FeatureOrigin"]]
 EVOLVABLE_CONFIG = [item for item in FULL_CONFIG if item[0].__name__ not in ["FeatureOrigin"]]
 

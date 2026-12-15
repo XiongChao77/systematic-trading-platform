@@ -3,7 +3,7 @@ from dataclasses import replace
 current_work_dir = os.path.dirname(__file__)
 sys.path.append(os.path.join(current_work_dir,'..'))
 from data_process import common
-from data_process import feature
+from data_process.features import feature
 
 DOGE_15m_TBM =common.BaseDefine(
     market_category="Cryptocurrency", data_source="binance_public_data", symbols=("DOGEUSDT",), interval="15m",
