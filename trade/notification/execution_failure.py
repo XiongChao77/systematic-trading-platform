@@ -89,11 +89,13 @@ class ExecutionFailureNotifications:
             recipient = destination or id(pipeline.notifier)
             groups.setdefault(recipient, []).append(pipeline)
         for recipient, affected in groups.items():
-            key = (id(connection), state["episode"], event, recipient)
+            # Account losses are deduplicated when the account leaves the authenticated set.
+            key = (id(connection), state["episode"], event, recipient) if event != "account_unauthorized" else None
             with self._lock:
                 if key in self._keys:
                     continue
-                self._keys.add(key)
+                if key is not None:
+                    self._keys.add(key)
             message = (
                 f"event=connection_{event} | runner_id={self.runner_id} | "
                 f"environment={connection.environment} | "

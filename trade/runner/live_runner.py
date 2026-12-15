@@ -81,6 +81,7 @@ from trade.venue.live.binance_data_feed import BinanceDataFeed
 from trade.core.venue_base import VenueBase
 from trade.core.strategy_base import StrategyBase
 from trade.venue.live.ctrader.ctrader_venue import (
+    CTraderAuthorizationLost,
     CTraderConnectionUnavailable,
     CTraderOpenApiConnection,
     CTraderRequestError,
@@ -367,6 +368,8 @@ class StrategyPipeline:
         required_seconds = (self.spec.strategy_config.fixed_hold_bars + 1) * self.interval_ms / 1000
         try:
             remaining_seconds = self.venue.seconds_until_market_close()
+        except CTraderAuthorizationLost:
+            raise
         except Exception:
             self.venue.logger.exception("cTrader trading calendar unavailable; entry blocked")
             return "market_schedule_unavailable"
@@ -460,6 +463,8 @@ class StrategyPipeline:
                 final_margin = expected_margin(quantity)
             if final_margin > margin_limit:
                 raise RuntimeError("Could not verify an affordable quantity after scaling")
+        except CTraderAuthorizationLost:
+            raise
         except Exception:
             logger.exception(
                 "cTrader margin precheck failed; entry rejected | instance_id=%s symbol=%s",
@@ -1054,6 +1059,7 @@ class LiveRunner:
                 prepare_output(self.output_dir)
             self._build(specs)
             for connection in self._ctrader_connections.values():
+                connection.set_account_callbacks(self._ctrader_account_closed, self._on_ctrader_authorization_lost)
                 connection.set_recovery_callbacks(self._on_ctrader_recovery_failed, self._on_ctrader_recovery_succeeded)
             if self._prediction_trace_config is not None:
                 self._prediction_trace = LivePredictionTraceRecorder(
@@ -1505,6 +1511,21 @@ class LiveRunner:
             len(self.feed_groups),
         )
 
+    def _ctrader_account_pipelines(self, connection, account_id):
+        return [p for p in self.strategy_pipelines
+                if pipeline_connection(p) is connection and p.venue.account_id == account_id]
+
+    def _ctrader_account_closed(self, connection, account_id):
+        affected = self._ctrader_account_pipelines(connection, account_id)
+        return bool(affected) and all(p.venue.market_is_scheduled_closed() for p in affected)
+
+    def _on_ctrader_authorization_lost(self, connection, account_id, request):
+        if not self._closed:
+            self._failure_notifications.connection_transition(
+                connection, self._ctrader_account_pipelines(connection, account_id),
+                "account_unauthorized", f"Trading account is not authorized | account={account_id} | request={request}",
+            )
+
     def _on_ctrader_recovery_failed(self, connection, reason: str) -> None:
         self._connection_transition(connection, "paused", reason)
 
@@ -1865,6 +1886,8 @@ class LiveRunner:
                 )
             if time.monotonic() >= deadline:
                 raise TimeoutError("Market-close window expired with an unconfirmed exit")
+        except CTraderAuthorizationLost:
+            return
         except Exception as exc:
             self.logger.exception(
                 "cTrader market-close check or exit failed | instance_id=%s", pipeline.spec.instance_id,
@@ -1916,6 +1939,8 @@ class LiveRunner:
                         timing.outcome = "completed"
                     else:
                         record_status("skipped", "Signal expired or strategy disabled")
+                except CTraderAuthorizationLost:
+                    record_status("skipped", "cTrader account authorization unavailable")
                 except Exception as exc:
                     timing.outcome = "failed"
                     record_status("failed", "Strategy execution failed; see runner logs")

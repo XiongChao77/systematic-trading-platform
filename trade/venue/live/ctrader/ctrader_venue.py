@@ -49,6 +49,10 @@ class CTraderConnectionUnavailable(ConnectionError):
     """The session is recovering or paused; no business request was submitted."""
 
 
+class CTraderAuthorizationLost(CTraderConnectionUnavailable):
+    """The account rejection has already been classified and handled."""
+
+
 class CTraderRequestError(RuntimeError):
     """An explicit error response from the broker, not a transport failure."""
 
@@ -272,6 +276,11 @@ class CTraderOpenApiConnection:
         self._account_ids_by_trader_login: dict[int, tuple[int, ...]] = {}
         self._account_environments_by_id: dict[int, str] = {}
         self._authenticated_account_ids: set[int] = set()
+        self._deferred_accounts: set[int] = set()
+        self._lost_accounts: set[int] = set()
+        self._account_authenticated_at: dict[int, float] = {}
+        self._account_closed = None
+        self._authorization_lost = None
         self._registered_account_ids: set[int] = set()
         self._account_ref_counts: dict[int, int] = {}
 
@@ -782,6 +791,8 @@ class CTraderOpenApiConnection:
                 if account_id not in self._registered_account_ids:
                     raise ConnectionError("cTrader account was released during authentication")
                 self._authenticated_account_ids.add(account_id)
+                self._account_authenticated_at[account_id] = time.monotonic()
+                self._deferred_accounts.discard(account_id)
             self._logger.info("cTrader account authenticated | account=%s", account_id)
 
     def authenticate(self, account_id: int | str) -> int:
@@ -822,6 +833,9 @@ class CTraderOpenApiConnection:
             self._account_ref_counts.pop(account_id, None)
             self._registered_account_ids.discard(account_id)
             self._authenticated_account_ids.discard(account_id)
+            self._account_authenticated_at.pop(account_id, None)
+            self._lost_accounts.discard(account_id)
+            self._deferred_accounts.discard(account_id)
             remove_account_quotes = True
             if not self._account_ref_counts and not self._closed:
                 self._closed = True
@@ -843,7 +857,7 @@ class CTraderOpenApiConnection:
             return (not self._closed and not self._recovery_running
                     and self._recovery_failure is None and self._connected.is_set()
                     and self._application_authenticated.is_set()
-                    and self._registered_account_ids <= self._authenticated_account_ids)
+                    and self._registered_account_ids <= self._authenticated_account_ids | self._deferred_accounts)
 
     @property
     def last_recovered_monotonic(self) -> float:
@@ -875,6 +889,33 @@ class CTraderOpenApiConnection:
         if failure is not None and failed is not None:
             failed(self, failure)
 
+    def set_account_callbacks(self, market_closed, authorization_lost):
+        self._account_closed = market_closed
+        self._authorization_lost = authorization_lost
+
+    def _handle_unauthorized(self, account_id, generation, request, started):
+        with self._authentication_lock:
+            # A late response must not invalidate a newer authorization on the same socket.
+            if (generation != self._connection_generation or account_id not in self._authenticated_account_ids
+                    or self._account_authenticated_at.get(account_id, 0) > started):
+                return
+            self._authenticated_account_ids.remove(account_id)
+            if self._account_closed and self._account_closed(self, account_id):
+                # Keep other accounts on this transport available during a scheduled break.
+                self._deferred_accounts.add(account_id)
+                self._logger.info("cTrader authorization deferred during scheduled closure | account=%s", account_id)
+                return
+            if account_id in self._lost_accounts:
+                return
+            self._lost_accounts.add(account_id)
+        self._logger.error(
+            "cTrader account authorization lost | environment=%s account=%s request=%s",
+            self.environment, account_id, request,
+        )
+        self._start_recovery()
+        if self._authorization_lost:
+            self._authorization_lost(self, account_id, request)
+
     def _start_recovery(self) -> None:
         with self._authentication_lock:
             if (self._closed or not self._ever_authenticated
@@ -893,17 +934,28 @@ class CTraderOpenApiConnection:
             generation = self._validate_authentication_session()
         self._start_heartbeat_timer()
         self._check_access_token(force_if_expiry_unknown=True)
-        self._authenticate_application()
+        same_session = self._application_authenticated.is_set()
+        if not same_session:
+            self._authenticate_application()
         self._reload_granted_accounts()
         with self._authentication_lock:
-            registered_ids = tuple(self._registered_account_ids)
+            registered_ids = self._registered_account_ids - self._deferred_accounts
+            # Avoid resubscribing healthy accounts on an existing transport.
+            missing = registered_ids - self._authenticated_account_ids
+            if same_session and (missing or self._lost_accounts):
+                registered_ids &= self._lost_accounts | missing
         for account_id in registered_ids:
-            self._authenticate_account(account_id)
-            # Read positions and pending orders before permitting fresh decisions.
-            self._send_request("ProtoOAReconcileReq", ctidTraderAccountId=account_id)
-            self._send_request("ProtoOATraderReq", ctidTraderAccountId=account_id)
+            try:
+                self._authenticate_account(account_id)
+                # Read positions and pending orders before permitting fresh decisions.
+                self._send_request("ProtoOAReconcileReq", ctidTraderAccountId=account_id)
+                self._send_request("ProtoOATraderReq", ctidTraderAccountId=account_id)
+            except CTraderAuthorizationLost:
+                if account_id not in self._deferred_accounts:
+                    raise
         with self._quote_lock:
-            subscriptions = [key for key in self._quote_events if key[0] in registered_ids]
+            subscriptions = [key for key in self._quote_events
+                             if key[0] in registered_ids and key[0] not in self._deferred_accounts]
             for key in subscriptions:
                 self._quote_events[key].clear()
         for account_id, symbol_id in subscriptions:
@@ -915,6 +967,9 @@ class CTraderOpenApiConnection:
     def _complete_recovery(self, generation) -> None:
         with self._authentication_lock:
             self._validate_authentication_session(generation, require_application=True)
+            if self._registered_account_ids - self._authenticated_account_ids - self._deferred_accounts:
+                raise ConnectionError("cTrader account authorization changed during recovery")
+            self._lost_accounts.clear()
             was_paused = self._recovery_failure is not None
             self._recovery_failure = None
             self._next_recovery_at = None
@@ -1077,9 +1132,16 @@ class CTraderOpenApiConnection:
             response_name = response.__class__.__name__
             if response_name.endswith("ErrorRes") or response_name.endswith("ErrorEvent"):
                 error_code = getattr(response, "errorCode", response_name)
+                description = getattr(response, "description", "") or ""
+                account_id = fields.get("ctidTraderAccountId")
+                if (account_id is not None and message_name not in self._AUTHENTICATION_MESSAGES
+                        and error_code == "INVALID_REQUEST"
+                        and description.strip().rstrip(".").casefold() == "trading account is not authorized"):
+                    self._handle_unauthorized(int(account_id), generation, message_name, started)
+                    raise CTraderAuthorizationLost(f"cTrader account {account_id} is not authorized")
                 raise CTraderRequestError(
                     f"cTrader request {message_name} failed: "
-                    f"{error_code}: {getattr(response, 'description', '')}",
+                    f"{error_code}: {description}",
                     error_code=error_code,
                 )
             success = True
@@ -1141,6 +1203,15 @@ class CTraderOpenApiConnection:
                 if not self._application_authenticated.wait(self._timeout):
                     raise ConnectionError("cTrader application session is not authorized")
                 account_id = fields.get("ctidTraderAccountId")
+                if account_id is not None and int(account_id) in self._deferred_accounts:
+                    if self._account_closed(self, int(account_id)):
+                        raise CTraderAuthorizationLost("cTrader authorization deferred during scheduled closure")
+                    # Restore positions and quote subscriptions before allowing fresh decisions.
+                    with self._authentication_lock:
+                        if int(account_id) in self._deferred_accounts:
+                            self._deferred_accounts.remove(int(account_id))
+                            self._start_recovery()
+                    raise CTraderAuthorizationLost("cTrader authorization resuming after scheduled closure")
                 if (
                     account_id is not None
                     and int(account_id) not in self._authenticated_account_ids
