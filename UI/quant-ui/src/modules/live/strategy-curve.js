@@ -15,7 +15,7 @@ const priceFormat = {
 };
 const utcDate = time => new Date(time).toISOString().slice(0, 10);
 
-export function mountStrategyCurve(panel, instanceId) {
+export function mountStrategyCurve(panel, strategyId) {
   const status = panel.querySelector('[data-role="curve-status"]');
   const element = panel.querySelector('[data-role="curve-chart"]');
   const legend = panel.querySelector('[data-role="curve-legend"]');
@@ -69,7 +69,7 @@ export function mountStrategyCurve(panel, instanceId) {
     if (disposed || controller || document.hidden) return;
     controller = new AbortController();
     try {
-      const payload = await loadLiveStrategyCurve(instanceId, { signal: controller.signal });
+      const payload = await loadLiveStrategyCurve(strategyId, { signal: controller.signal });
       if (disposed) return;
       if (!payload.available) {
         showStatus("No strategy equity history is available.");

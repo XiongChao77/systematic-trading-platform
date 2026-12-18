@@ -1,5 +1,7 @@
 # Trading architecture: one strategy, multiple venues
 
+See [Live venue architecture](VENUE_ARCHITECTURE.md) for crypto account allocation, execution and recovery.
+
 `Venue` is the adapter between a reusable strategy and a concrete trading environment.
 The feed supplies market data to the venue; the venue passes market and trading state to
 the strategy, receives its decision, and converts that decision into an order.

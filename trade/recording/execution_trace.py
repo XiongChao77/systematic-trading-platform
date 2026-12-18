@@ -13,7 +13,7 @@ from typing import Any
 from trade.recording.persistent_csv import AppendCsv
 from trade.core.execution import ExecutionEvent, ExecutionReport
 
-SCHEMA_VERSION = "4"
+SCHEMA_VERSION = "5"
 
 
 @dataclass(frozen=True)
@@ -42,7 +42,7 @@ def _identity_fields(
     *,
     runner_id: str,
     run_id: str,
-    instance_id: str,
+    strategy_id: str,
     strategy_hash: str,
     venue: str,
     account_id: str,
@@ -56,7 +56,7 @@ def _identity_fields(
         "schema_version": SCHEMA_VERSION,
         "runner_id": runner_id,
         "run_id": run_id,
-        "instance_id": instance_id,
+        "strategy_id": strategy_id,
         "strategy_hash": strategy_hash,
         "venue": venue,
         "account_id": account_id,
@@ -73,7 +73,7 @@ class LiveExecutionTraceRecorder:
         "schema_version",
         "runner_id",
         "run_id",
-        "instance_id",
+        "strategy_id",
         "strategy_hash",
         "venue",
         "account_id",
@@ -208,7 +208,7 @@ class LiveExecutionTraceRecorder:
         self,
         report: ExecutionReport,
         *,
-        instance_id: str,
+        strategy_id: str,
         strategy_hash: str,
         venue: str,
         account_id: str,
@@ -223,7 +223,7 @@ class LiveExecutionTraceRecorder:
                 "report",
                 report,
                 self._identity(
-                    instance_id=instance_id,
+                    strategy_id=strategy_id,
                     strategy_hash=strategy_hash,
                     venue=venue,
                     account_id=account_id,
@@ -238,7 +238,7 @@ class LiveExecutionTraceRecorder:
         self,
         event: ExecutionEvent,
         *,
-        instance_id: str,
+        strategy_id: str,
         strategy_hash: str,
         venue: str,
         account_id: str,
@@ -253,7 +253,7 @@ class LiveExecutionTraceRecorder:
                 "event",
                 event,
                 self._identity(
-                    instance_id=instance_id,
+                    strategy_id=strategy_id,
                     strategy_hash=strategy_hash,
                     venue=venue,
                     account_id=account_id,

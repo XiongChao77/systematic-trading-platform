@@ -89,7 +89,7 @@ class ConnectionSnapshot(StrictModel):
 
 class StrategySnapshot(StrictModel):
     collection_scope: Literal["idle", "overview", "detail"] = "detail"
-    instance_id: str = Field(min_length=1)
+    strategy_id: str = Field(min_length=1)
     strategy_hash: str = Field(min_length=1)
     account_id: str = ""
     trader_login: str = ""
@@ -97,6 +97,9 @@ class StrategySnapshot(StrictModel):
     venue: str = Field(min_length=1)
     symbol: str = Field(min_length=1)
     interval: str = Field(min_length=1)
+    real_equity: float | None = None
+    unallocated: float | None = None
+    net_transfers: float = 0.0
     initial_balance: float | None = Field(default=None, ge=0.0)
     start_time: AwareDatetime | None = None
     risk_per_trade_pct: float = Field(ge=0.0, le=1.0)

@@ -53,7 +53,7 @@ class ExecutionFailureNotifications:
     ):
         # Order IDs distinguish rejected children in a partially filled execution.
         key = (
-            pipeline.spec.instance_id,
+            pipeline.spec.strategy_id,
             order_id or client_order_id or execution_id,
             status,
         )
@@ -64,7 +64,7 @@ class ExecutionFailureNotifications:
         when = event_at or datetime.now(timezone.utc)
         message = (
             f"ERROR | event=order_execution_failed | runner_id={self.runner_id} | "
-            f"instance_id={pipeline.spec.instance_id} | strategy_hash={pipeline.spec.hash_id} | "
+            f"strategy_id={pipeline.spec.strategy_id} | strategy_hash={pipeline.spec.hash_id} | "
             f"symbol={pipeline.spec.base_define.symbol} | "
             f"execution_id={execution_id} | order_id={order_id} | client_order_id={client_order_id} | "
             f"order_role={order_role} | side={side} | status={status} | quantity={quantity} | "
@@ -99,7 +99,7 @@ class ExecutionFailureNotifications:
             message = (
                 f"event=connection_{event} | runner_id={self.runner_id} | "
                 f"environment={connection.environment} | "
-                f"instance_ids={','.join(p.spec.instance_id for p in affected)} | "
+                f"strategy_ids={','.join(p.spec.strategy_id for p in affected)} | "
                 f"next_retry_at={state['next_retry_at']} | "
                 f"event_at_utc={datetime.now(timezone.utc).isoformat()} | reason={reason}"
             )

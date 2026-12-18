@@ -26,17 +26,16 @@ def main():
     output.mkdir(parents=True, exist_ok=True)
     summary = json.loads((source / "summary.json").read_text())
     execution_dir = Path(args.execution_dir) if args.execution_dir else output / "reconciled"
-    executions = pd.read_csv(execution_dir / "executions.csv", low_memory=False)
-    fills = pd.read_csv(execution_dir / "fills.csv", low_memory=False)
-    executions = executions.drop_duplicates(["instance_id", "execution_id"])
+    executions = pd.read_csv(execution_dir / "executions.csv", low_memory=False, dtype={"strategy_id": str})
+    executions = executions.drop_duplicates(["strategy_id", "execution_id"])
     executions = executions.loc[executions.order_role.eq("entry") & executions.filled_quantity.gt(0)].copy()
     executions["event_time"] = pd.to_datetime(executions.decision_at_utc, utc=True, format="mixed").fillna(
         pd.to_datetime(executions.first_fill_at_utc, utc=True, format="mixed"))
     executions["candle_close"] = (executions.event_time.dt.floor("15min") - pd.Timedelta(milliseconds=1)).dt.as_unit("ms").astype("int64")
-    by_model, by_instance, metadata, reports = {}, {}, {}, {}
-    aliases = {}
+    by_model, by_strategy, metadata, reports = {}, {}, {}, {}
+    strategies = {}
     for record in summary["strategies"]:
-        identity, model_hash = record["instance_id"], record["hash_id"]
+        identity, model_hash = record["strategy_id"], record["hash_id"]
         detail = pd.read_csv(source / f"{identity}.csv", float_precision="round_trip")
         if args.start_utc:
             start_ms = pd.Timestamp(args.start_utc).value // 1_000_000
@@ -44,17 +43,10 @@ def main():
         if detail.empty:
             continue
         by_model.setdefault(model_hash, []).append(detail)
-        venue, account, symbol, interval, _ = identity.split("|")
-        if interval != "15m":
+        if record["interval"] != "15m":
             raise ValueError("This audit expects 15-minute traces")
-        canonical = identity
-        if venue == "ctrader":
-            candidates = fills.loc[fills.execution_id.astype(str).str.startswith(f"ctrader-{account}-"), "instance_id"]
-            accounts = {value.split("|")[1] for value in candidates}
-            if len(accounts) == 1:
-                canonical = "|".join([venue, accounts.pop(), symbol, interval, model_hash])
-        aliases[identity] = canonical
-        by_instance.setdefault(canonical, []).append(detail)
+        strategies[identity] = record
+        by_strategy.setdefault(identity, []).append(detail)
         metadata[model_hash] = record
         if model_hash not in reports:
             root = Path(record["model_path"]).parent.parent
@@ -115,13 +107,14 @@ def main():
 
     frequencies = []
     daily_rows = []
-    for identity, frames in by_instance.items():
+    for identity, frames in by_strategy.items():
         live = combine(frames)
-        venue, _, symbol, _, model_hash = identity.split("|")
+        record = strategies[identity]
+        venue, symbol, model_hash = record["venue"], record["symbol"], record["hash_id"]
         first, last = int(live.close_time_ms_utc.iloc[0]), int(live.close_time_ms_utc.iloc[-1])
         calendar_days = (last - first + 900_000) / 86_400_000
         observed_days = len(live) / 96
-        entry_executions = executions.loc[executions.instance_id.eq(identity) & executions.candle_close.between(first, last)]
+        entry_executions = executions.loc[executions.strategy_id.eq(identity) & executions.candle_close.between(first, last)]
         # Recovered cTrader split children may have separate synthetic execution
         # IDs. Count one filled directional entry per strategy candle, while
         # retaining raw execution counts for auditability.
@@ -144,7 +137,7 @@ def main():
         rates = counts / calendar_days
         rate = len(entries) / calendar_days
         row = {
-            "instance_id": identity, "symbol": symbol, "venue": venue, "hash_id": model_hash,
+            "strategy_id": identity, "symbol": symbol, "venue": venue, "hash_id": model_hash,
             "calendar_days": calendar_days, "observed_prediction_days": observed_days,
             "prediction_coverage": observed_days / calendar_days,
             "filled_execution_records": len(entry_executions),
@@ -170,7 +163,7 @@ def main():
         days = pd.to_datetime(live.close_time_ms_utc, unit="ms", utc=True).dt.floor("D")
         for day, bars in live.groupby(days):
             es = observed_entries.loc[observed_entries.event_time.dt.floor("D").eq(day)]
-            daily_rows.append({"instance_id": identity, "date_utc": day.date().isoformat(),
+            daily_rows.append({"strategy_id": identity, "date_utc": day.date().isoformat(),
                                "prediction_bars": len(bars), "filled_entries": len(es)})
     pd.DataFrame(frequencies).to_csv(output / "trade_frequency.csv", index=False)
     pd.DataFrame(daily_rows).to_csv(output / "daily_observations.csv", index=False)
@@ -179,7 +172,7 @@ def main():
     overview = []
     for symbol, group in distribution_frame.loc[distribution_frame.period.eq("forward")].groupby("symbol"):
         frequency = frequency_frame.loc[frequency_frame.symbol.eq(symbol)]
-        row = {"symbol": symbol, "models": len(group), "instances": len(frequency),
+        row = {"symbol": symbol, "models": len(group), "strategies": len(frequency),
                "model_candle_observations": int(group.live_bars.sum()),
                "filled_entries": int(frequency.filled_entry_count.sum()),
                "observed_coverage": frequency.observed_prediction_days.sum() / frequency.calendar_days.sum(),
@@ -197,10 +190,9 @@ def main():
         "start_utc_filter": args.start_utc,
         "historical_baseline": "Saved forward-period reports; long-period distributions are secondary",
         "prediction_aggregation": "One observation per model hash and candle; account duplicates removed",
-        "trade_count": "Filled directional entry candles; executions deduplicated by instance and execution ID, then grouped by instance, candle and side to consolidate recovered split children",
+        "trade_count": "Filled directional entry candles; executions deduplicated by strategy and execution ID, then grouped by strategy, candle and side to consolidate recovered split children",
         "calendar_alignment": "Decision time, falling back to first fill time, floored to 15 minutes minus 1 ms",
         "frequency_denominators": "Calendar span and observed prediction bars / 96, reported separately",
-        "aliases_inferred_from_fill_execution_ids": aliases,
         "unresolved_models": summary["unresolved"],
         "limitations": ["Recorded prediction coverage is not an authoritative uptime measure",
                         "Historical and live periods contain different market conditions",

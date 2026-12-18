@@ -20,6 +20,7 @@ from data_process import common
 from trade.monitoring import LIVE_DISPLAY_VENUES
 from trade.runner.connection_state import pipeline_connection
 from trade.core.dashboard_base import AccountDashboard
+from trade.account.venue import LogicalVenue
 from trade.core.dashboard_reads import DashboardReads
 
 
@@ -64,7 +65,7 @@ class LiveStateRegistry:
 
     def __init__(self, pipelines) -> None:
         self._lock = threading.Lock()
-        self._pipelines = {pipeline.spec.instance_id: pipeline for pipeline in pipelines}
+        self._pipelines = {pipeline.spec.strategy_id: pipeline for pipeline in pipelines}
         self._signals: dict[str, dict[str, Any]] = {}
         self._position_open_times: dict[str, tuple[str, datetime]] = {}
         self.collection_timings: dict[str, float] = {}
@@ -86,7 +87,7 @@ class LiveStateRegistry:
     def connection_changed(self, pipelines):
         with self._lock:
             for pipeline in pipelines:
-                identity = pipeline.spec.instance_id
+                identity = pipeline.spec.strategy_id
                 connection = pipeline_connection(pipeline)
                 if connection is None or connection.trading_ready:
                     self._snapshots.pop(identity, None)
@@ -122,11 +123,11 @@ class LiveStateRegistry:
             "reason": "Waiting for strategy execution", "updated_at": _iso(updated_at),
         }
         with self._lock:
-            self._signals[pipeline.spec.instance_id] = payload
+            self._signals[pipeline.spec.strategy_id] = payload
 
     def record_execution_status(self, pipeline, updated_at, status, reason):
         with self._lock:
-            signal = self._signals.get(pipeline.spec.instance_id)
+            signal = self._signals.get(pipeline.spec.strategy_id)
             if signal is not None and signal["updated_at"] == _iso(updated_at):
                 signal.update(decision=status, reason=reason)
 
@@ -151,12 +152,12 @@ class LiveStateRegistry:
             "updated_at": _iso(updated_at),
         }
         with self._lock:
-            current = self._signals.get(pipeline.spec.instance_id)
+            current = self._signals.get(pipeline.spec.strategy_id)
             if current is not None and current["updated_at"] > payload["updated_at"]:
                 return
-            self._signals[pipeline.spec.instance_id] = payload
+            self._signals[pipeline.spec.strategy_id] = payload
             if intent.action.value in {"open", "close"}:
-                self._position_open_times.pop(pipeline.spec.instance_id, None)
+                self._position_open_times.pop(pipeline.spec.strategy_id, None)
 
     def update_demand(self, demand) -> None:
         now = time.monotonic()
@@ -173,43 +174,43 @@ class LiveStateRegistry:
                 if self._collection_scope(identity, now) != previous[identity]:
                     wake.set()
 
-    def _collection_scope(self, instance_id, now):
-        if self._detail_until.get(instance_id, 0) > now:
+    def _collection_scope(self, strategy_id, now):
+        if self._detail_until.get(strategy_id, 0) > now:
             return "detail"
         if self._overview_until > now or (
-            instance_id in self._crypto_instances and self._crypto_overview_until > now
+            strategy_id in self._crypto_instances and self._crypto_overview_until > now
         ):
             return "overview"
         return None
 
-    def collection_scope(self, instance_id):
+    def collection_scope(self, strategy_id):
         with self._lock:
-            return self._collection_scope(instance_id, time.monotonic())
+            return self._collection_scope(strategy_id, time.monotonic())
 
     def start_collection(self, interval_seconds: float, logger: logging.Logger) -> None:
         if self._collectors:
             return
         self._collection_stop.clear()
-        for instance_id, pipeline in self._pipelines.items():
+        for strategy_id, pipeline in self._pipelines.items():
             thread = threading.Thread(
-                target=self._collect_strategy, args=(instance_id, pipeline, interval_seconds, logger),
-                name=f"dashboard-{instance_id}", daemon=True,
+                target=self._collect_strategy, args=(strategy_id, pipeline, interval_seconds, logger),
+                name=f"dashboard-{strategy_id}", daemon=True,
             )
             self._collectors.append(thread)
             thread.start()
 
-    def _collect_strategy(self, instance_id, pipeline, interval_seconds, logger):
-        wake = self._collection_wake[instance_id]
+    def _collect_strategy(self, strategy_id, pipeline, interval_seconds, logger):
+        wake = self._collection_wake[strategy_id]
         while not self._collection_stop.is_set():
             wake.clear()
-            scope = self.collection_scope(instance_id)
+            scope = self.collection_scope(strategy_id)
             connection = self._connection_state(pipeline)
             if connection is not None and connection["status"] != "ready":
                 wake.wait(interval_seconds)
                 continue
             if scope is None:
                 with self._lock:
-                    self._snapshots.pop(instance_id, None)
+                    self._snapshots.pop(strategy_id, None)
                 wake.wait(interval_seconds)
                 continue
             started = time.monotonic()
@@ -218,16 +219,16 @@ class LiveStateRegistry:
                 with self._lock:
                     if self._collection_stop.is_set():
                         return
-                    self._snapshots[instance_id] = (started, snapshot)
+                    self._snapshots[strategy_id] = (started, snapshot)
             except Exception as exc:
-                logger.exception("Dashboard collection failed | strategy=%s", instance_id)
+                logger.exception("Dashboard collection failed | strategy=%s", strategy_id)
                 snapshot = self._snapshot_pipeline(pipeline, None, "running", collect=False)
                 snapshot["errors"].append({"component": "dashboard", "message": str(exc) or type(exc).__name__})
                 with self._lock:
-                    self._snapshots[instance_id] = (started, snapshot)
+                    self._snapshots[strategy_id] = (started, snapshot)
             self.updated.set()
             elapsed = time.monotonic() - started
-            logger.debug("Dashboard collection timing | strategy=%s total_ms=%.1f", instance_id, elapsed * 1000)
+            logger.debug("Dashboard collection timing | strategy=%s total_ms=%.1f", strategy_id, elapsed * 1000)
             wake.wait(max(0.0, interval_seconds - elapsed))
 
     def stop_collection(self) -> None:
@@ -245,8 +246,8 @@ class LiveStateRegistry:
             cached = deepcopy(self._snapshots)
             signals = deepcopy(self._signals)
         results = []
-        for instance_id, pipeline in self._pipelines.items():
-            entry = cached.get(instance_id)
+        for strategy_id, pipeline in self._pipelines.items():
+            entry = cached.get(strategy_id)
             connection = self._connection_state(pipeline)
             snapshot = entry[1] if entry else self._snapshot_pipeline(pipeline, None, status, collect=False)
             snapshot["dashboard_age_seconds"] = None if entry is None else max(0.0, now - entry[0])
@@ -256,8 +257,8 @@ class LiveStateRegistry:
                 snapshot["collection_scope"] = "idle"
                 snapshot["availability"]["account"] = False
                 snapshot["availability"]["position"] = False
-            snapshot["latest_signal"] = signals.get(instance_id)
-            snapshot["availability"]["latest_signal"] = instance_id in signals
+            snapshot["latest_signal"] = signals.get(strategy_id)
+            snapshot["availability"]["latest_signal"] = strategy_id in signals
             position = snapshot["position"]
             if position and position.get("opened_at") and snapshot["max_holding_seconds"] is not None:
                 opened_at = datetime.fromisoformat(position["opened_at"])
@@ -271,27 +272,27 @@ class LiveStateRegistry:
             return dict(self.collection_timings)
 
     @contextmanager
-    def _time_component(self, instance_id: str, component: str):
+    def _time_component(self, strategy_id: str, component: str):
         started = time.monotonic()
         try:
             yield
         finally:
             elapsed = time.monotonic() - started
             with self._lock:
-                self.collection_timings[f"{instance_id}/{component}"] = elapsed
+                self.collection_timings[f"{strategy_id}/{component}"] = elapsed
 
     def _position_opened_at(self, pipeline, dashboard_position) -> datetime | None:
-        instance_id = pipeline.spec.instance_id
+        strategy_id = pipeline.spec.strategy_id
         side = dashboard_position.side.value
         with self._lock:
-            cached = self._position_open_times.get(instance_id)
+            cached = self._position_open_times.get(strategy_id)
         if cached is not None and cached[0] == side:
             return cached[1]
 
         opened_at = dashboard_position.opened_at
         if opened_at is None:
-            result = self._timing_reads.batch({instance_id: lambda: pipeline.venue.get_dashboard_position_open_time(dashboard_position)})
-            opened_at = result(instance_id)
+            result = self._timing_reads.batch({strategy_id: lambda: pipeline.venue.get_dashboard_position_open_time(dashboard_position)})
+            opened_at = result(strategy_id)
         if opened_at is None:
             return None
         if not isinstance(opened_at, datetime):
@@ -301,12 +302,12 @@ class LiveStateRegistry:
         else:
             opened_at = opened_at.astimezone(UTC)
         with self._lock:
-            self._position_open_times[instance_id] = (side, opened_at)
+            self._position_open_times[strategy_id] = (side, opened_at)
         return opened_at
 
-    def _clear_position_opened_at(self, instance_id: str) -> None:
+    def _clear_position_opened_at(self, strategy_id: str) -> None:
         with self._lock:
-            self._position_open_times.pop(instance_id, None)
+            self._position_open_times.pop(strategy_id, None)
 
     @staticmethod
     def _max_holding_seconds(pipeline) -> float | None:
@@ -357,14 +358,14 @@ class LiveStateRegistry:
         if collect and not isinstance(venue, AccountDashboard):
             errors.append({"component": "dashboard", "message": f"{type(venue).__name__} has no dashboard interface"})
         elif collect:
-            with self._time_component(pipeline.spec.instance_id, "dashboard"):
+            with self._time_component(pipeline.spec.strategy_id, "dashboard"):
                 result = self._snapshot_reads.batch(
-                    {(pipeline.spec.instance_id, scope): (venue.get_dashboard_snapshot if scope == "detail"
+                    {(pipeline.spec.strategy_id, scope): (venue.get_dashboard_snapshot if scope == "detail"
                                                         else venue.get_dashboard_overview)}, timeout=1.25,
                     logger=logging.getLogger(__name__) if venue_name.casefold() == "ctrader" else None,
-                    context=f"snapshot:{pipeline.spec.instance_id}:{scope}",
+                    context=f"snapshot:{pipeline.spec.strategy_id}:{scope}",
                 )
-                dashboard = result((pipeline.spec.instance_id, scope))
+                dashboard = result((pipeline.spec.strategy_id, scope))
             account = None if dashboard.account is None else asdict(dashboard.account)
             dashboard_position = dashboard.position
             account_updated_at = dashboard.account_updated_at
@@ -383,11 +384,11 @@ class LiveStateRegistry:
 
         if dashboard_position is None:
             if position_available:
-                self._clear_position_opened_at(pipeline.spec.instance_id)
+                self._clear_position_opened_at(pipeline.spec.strategy_id)
         elif scope == "detail":
             opened_at = None
             try:
-                with self._time_component(pipeline.spec.instance_id, "position_timing"):
+                with self._time_component(pipeline.spec.strategy_id, "position_timing"):
                     opened_at = self._position_opened_at(
                         pipeline,
                         dashboard_position,
@@ -418,7 +419,7 @@ class LiveStateRegistry:
 
         return {
             "collection_scope": scope if collect else "idle",
-            "instance_id": pipeline.spec.instance_id,
+            "strategy_id": pipeline.spec.strategy_id,
             "strategy_hash": pipeline.spec.hash_id,
             "account_id": "" if venue_name == "ctrader" else pipeline.spec.account_id,
             "trader_login": str(pipeline.spec.venue_config.trader_login) if venue_name == "ctrader" else "",
@@ -427,6 +428,9 @@ class LiveStateRegistry:
             "symbol": pipeline.spec.base_define.symbol,
             "interval": pipeline.spec.base_define.interval,
             "initial_balance": getattr(pipeline, "initial_balance", None),
+            "real_equity": float(venue.manager.real_equity) if isinstance(venue, LogicalVenue) else None,
+            "unallocated": float(venue.manager.unallocated) if isinstance(venue, LogicalVenue) else None,
+            "net_transfers": float(venue.account.net_transfers) if isinstance(venue, LogicalVenue) else 0.0,
             "start_time": getattr(pipeline, "start_time", None),
             "risk_per_trade_pct": risk_per_trade_pct,
             "max_daily_loss_pct": max_daily_loss_pct,
@@ -541,14 +545,14 @@ class LiveMonitoringService:
         now = time.monotonic()
         for strategy in strategies:
             for error in strategy.get("errors", []):
-                key = (strategy["instance_id"], error["component"])
+                key = (strategy["strategy_id"], error["component"])
                 last_log = self._last_component_error_logs.get(key, 0.0)
                 if now - last_log < self.ERROR_LOG_INTERVAL_SECONDS:
                     continue
                 self._last_component_error_logs[key] = now
                 self.logger.info(
                     "Live dashboard data unavailable | strategy=%s component=%s error=%s",
-                    strategy["instance_id"],
+                    strategy["strategy_id"],
                     error["component"],
                     error["message"],
                 )

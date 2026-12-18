@@ -9,8 +9,9 @@
     },
     "prediction_trace": true,
     "execution_trace": true,
-    "strategy":{
-        "ctrader-live-the5ers-1": {
+    "strategy": [
+        {
+            "strategy_id": "strategy-001",
             "run_live": false,
             "enable": true,
             "compound": false,
@@ -18,25 +19,26 @@
             "config_path": "../../output/reports.jsonl",
             "model_path": "../../quant_output/experiment/valid_train_out/ctrader-report-hash",
             "device": "cpu",
-            "broker_config":{
+            "broker_config": {
                 "initial_equity": 200000,
                 "commission_pct": 0.05,
-                "leverage":  10.0,
-                "margin_warn_pct":  0.95
+                "leverage": 10.0,
+                "margin_warn_pct": 0.95
             },
-            "venue": "cTrader",
-            "cTrader": {
+            "venue": "ctrader",
+            "ctrader": {
                 "path": "../exchange/ctrader/account/keys/main",
                 "trader_login": "12345678",
-                "firm":"the5ers",
+                "firm": "the5ers",
                 "stage": "challenge",
-                "login":"531400400",
-                "password":"REPLACE_WITH_PASSWORD",
+                "login": "531400400",
+                "password": "REPLACE_WITH_PASSWORD",
                 "profit_target": 0.1,
                 "max_loss": 0.1
             }
         },
-        "bitget-live-1": {
+        {
+            "strategy_id": "strategy-002",
             "hash": "bitget-report-hash",
             "run_live": false,
             "enable": true,
@@ -50,44 +52,10 @@
                 "leverage": 10.0,
                 "margin_warn_pct": 0.95
             },
-            "venue": "Bitget",
-            "Bitget": {
+            "venue": "bitget",
+            "bitget": {
                 "path": "../../LiveTrading/bitget/trading1"
             }
-        },
-        "id2":
-        {
-            "hash":"6b41d3de9072",
-            "run_live": true,
-            "enable": true,
-            "compound": true,
-            "config_path": "../../output/reports.jsonl",
-            "model_path":"./model",
-            "broker_config":{
-                "initial_equity": 200000,
-                "commission_pct": 0.05,
-                "leverage":  10.0,
-                "margin_warn_pct":  0.95
-            },
-            "venue": "MT5/Bybit/Binance",
-            "MT5":{
-                "path":"C:\\Program Files\\FTMO Global Markets MT5 Terminal\\terminal64.exe",
-                "cost":1200,
-                "firm":"ftmo",
-                "challenge_type":"1step",
-                "stage":"verification",
-                "login":"531400400",
-                "password":"xxxxxx",
-                "server":"FTMO-Server3",
-                "profit_target": 0.1,
-                "max_loss": 0.1,
-                "hedge": "true",
-                "hedge_venue":"Bybit/binance",
-                "hedge_key_path":"../exchange/binance/account_k/keys/main"
-            },
-            "Bybit/binance":{
-                "path":"C:\\Program Files\\FTMO Global Markets MT5 Terminal\\terminal64.exe"
-            }
         }
-    }
+    ]
 }

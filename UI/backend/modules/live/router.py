@@ -19,7 +19,7 @@ from UI.backend.modules.live.store import (
     live_snapshot_store,
 )
 from trade.recording.strategy_curves import CURVES_REPORT_NAME
-from trade.recording.bitget_portfolio_details import latest_portfolio_report
+from trade.recording.portfolio_details import latest_portfolio_report
 
 
 logger = logging.getLogger("uvicorn.error")
@@ -82,31 +82,31 @@ async def strategies(viewer_id: str = "", crypto_only: bool = False) -> dict[str
     return live_snapshot_store.strategies(crypto_only=crypto_only)
 
 
-@router.get("/api/live/strategies/{instance_id}")
-async def strategy_detail(instance_id: str, viewer_id: str = "") -> dict[str, Any]:
-    strategy = live_snapshot_store.strategy(instance_id)
+@router.get("/api/live/strategies/{strategy_id}")
+async def strategy_detail(strategy_id: str, viewer_id: str = "") -> dict[str, Any]:
+    strategy = live_snapshot_store.strategy(strategy_id)
     if strategy is None:
         raise HTTPException(status_code=404, detail="Live strategy not found")
     if viewer_id:
-        live_snapshot_store.watch(viewer_id, instance_id)
+        live_snapshot_store.watch(viewer_id, strategy_id)
     return strategy
 
 
-@router.get("/api/live/strategies/{instance_id}/curve")
-def strategy_equity_curve(instance_id: str) -> dict[str, Any]:
-    strategy = live_snapshot_store.strategy(instance_id)
+@router.get("/api/live/strategies/{strategy_id}/curve")
+def strategy_equity_curve(strategy_id: str) -> dict[str, Any]:
+    strategy = live_snapshot_store.strategy(strategy_id)
     if strategy is None:
         raise HTTPException(status_code=404, detail="Live strategy not found")
     runner_id = strategy["runner_id"]
-    if strategy["venue"].casefold() != "bitget" or runner_id in {".", ".."} or Path(runner_id).name != runner_id:
+    if runner_id in {".", ".."} or Path(runner_id).name != runner_id:
         return {"available": False}
-    path = Path(common.PERSISTENCE_DIR) / "live_runner" / runner_id / "bitget_performance" / CURVES_REPORT_NAME
+    path = Path(common.PERSISTENCE_DIR) / "live_runner" / runner_id / CURVES_REPORT_NAME
     try:
         curves = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
         return {"available": False}
-    curve = curves.get(strategy["account_id"])
-    if not curve or curve["strategy_hash"] != strategy["strategy_hash"]:
+    curve = curves.get(strategy_id)
+    if not curve:
         return {"available": False}
     return {"available": True, **curve}
 

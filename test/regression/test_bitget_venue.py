@@ -446,7 +446,7 @@ def test_runner_parses_and_constructs_bitget(credentials, monkeypatch):
     monkeypatch.setattr(bitget_venue, "BitgetVenue", factory)
     spec = SimpleNamespace(
         venue_config=config,
-        instance_id="one",
+        strategy_id="one",
         hash_id="hash",
         base_define=SimpleNamespace(symbol="BTCUSDT"),
     )

@@ -53,7 +53,8 @@ from trade.runner.connection_state import pipeline_can_trade, pipeline_connectio
 from trade.runner.account_execution import AccountExecution
 from trade.runner.stage_timing import StageTiming
 from trade.runner.config import BrokerConfig
-from trade.runner.identity import instance_key, display_name
+from trade.runner.identity import validate_strategy_ids, display_name
+from trade.venue.live.account_identity import API_KEY_FILES, resolve_crypto_account_id
 from trade.venue.mock_venue import MockVenue
 from trade.runner.initial_state import initialize_strategies
 from trade.monitoring.live_monitoring import (
@@ -67,7 +68,7 @@ from trade.recording.prediction_trace import (
     PredictionTraceConfig,
 )
 from trade.recording.persistent_output import OutputLease, prepare_output
-from trade.recording.daily_bitget import DailyBitgetUpdate
+from trade.recording.daily_history import DailyHistoryUpdate
 from trade.recording.execution_trace import (
     ExecutionTraceConfig,
     LiveExecutionTraceRecorder,
@@ -79,6 +80,9 @@ from trade.notification.telegram_notify import TelegramNotify
 from trade.notification.execution_failure import ExecutionFailureNotifications
 from trade.venue.live.binance_data_feed import BinanceDataFeed
 from trade.core.venue_base import VenueBase
+from trade.account.manager import CryptoAccountManager
+from trade.account.venue import LogicalVenue
+from trade.venue.live.crypto_exchange_venue import CryptoExchangeVenue
 from trade.core.strategy_base import StrategyBase
 from trade.venue.live.ctrader.ctrader_venue import (
     CTraderAuthorizationLost,
@@ -212,7 +216,7 @@ def _manages_market_close(venue_config: LiveVenueConfigBase) -> bool:
 
 @dataclass
 class LiveStrategySpec:
-    instance_id: str
+    strategy_id: str
     hash_id: str
     run_live: bool
     model_path: str
@@ -225,6 +229,8 @@ class LiveStrategySpec:
     strategy_config: Any = None
     broker_config: BrokerConfig = None
     venue_config: LiveVenueConfigBase = None
+    capital_transfers: tuple[dict, ...] = ()
+    bnb_reserve: bool = False
 
     @property
     def display_name(self) -> str:
@@ -238,6 +244,16 @@ class LiveStrategySpec:
         if not isinstance(self.enable, bool):
             raise TypeError("Live strategy enable must be a boolean")
         venue_name = str(getattr(self.venue_config, "venue", "")).strip().casefold()
+        if self.capital_transfers and venue_name not in {"bitget", "binance", "bybit"}:
+            raise ValueError("Internal transfers require a crypto venue")
+        references = set()
+        for item in self.capital_transfers:
+            if not isinstance(item, dict) or set(item) != {"reference", "amount"}:
+                raise ValueError("Each capital transfer requires reference and amount")
+            reference = item["reference"]
+            if not isinstance(reference, str) or not reference.strip() or reference in references:
+                raise ValueError("Capital transfer references must be unique nonempty strings")
+            references.add(reference)
         if venue_name == "ctrader" and self.compound:
             raise ValueError("cTrader live strategies require compound=false")
 
@@ -405,7 +421,7 @@ class StrategyPipeline:
             message = (
                 f"date={datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')} | "
                 f"runner_id={self.runner_id} | "
-                f"instance_id={self.spec.instance_id} | "
+                f"strategy_id={self.spec.strategy_id} | "
                 f"event={rejection_reason} | "
                 f"initial_equity={initial_equity:.2f} | "
                 f"current_equity={current_equity:.2f}"
@@ -418,7 +434,7 @@ class StrategyPipeline:
             logger = getattr(self.venue, "logger", None) or logging.getLogger("trade.live")
             logger.info(
                 "cTrader entry quantity reduced by account boundary | " "strategy=%s hash=%s symbol=%s requested=%g submitted=%g " "equity=%.2f",
-                self.spec.instance_id,
+                self.spec.strategy_id,
                 self.spec.hash_id,
                 self.spec.base_define.symbol,
                 original_quantity,
@@ -467,15 +483,15 @@ class StrategyPipeline:
             raise
         except Exception:
             logger.exception(
-                "cTrader margin precheck failed; entry rejected | instance_id=%s symbol=%s",
-                self.spec.instance_id, self.spec.base_define.symbol,
+                "cTrader margin precheck failed; entry rejected | strategy_id=%s symbol=%s",
+                self.spec.strategy_id, self.spec.base_define.symbol,
             )
             return self._rejected_entry(intent, "margin_precheck_failed")
 
         if quantity < margin_quantity:
             message = (
                 f"WARNING | event=margin_quantity_reduced | runner_id={self.runner_id} | "
-                f"instance_id={self.spec.instance_id} | symbol={self.spec.base_define.symbol} | "
+                f"strategy_id={self.spec.strategy_id} | symbol={self.spec.base_define.symbol} | "
                 f"trader_login={self.spec.venue_config.trader_login} | "
                 f"required_margin={required_margin:.8g} | available_margin={available_margin:.8g} | "
                 f"margin_limit={margin_limit:.8g} | max_margin_ratio={self.MAX_MARGIN_RATIO:.8g} | "
@@ -506,8 +522,8 @@ class StrategyPipeline:
         if intent.take_profit_pct > max_take_profit_pct:
             logger.info(
                 "cTrader take profit reduced by account boundary | "
-                "instance_id=%s original_take_profit_pct=%g submitted_take_profit_pct=%g quantity=%g",
-                self.spec.instance_id, intent.take_profit_pct, max_take_profit_pct, quantity,
+                "strategy_id=%s original_take_profit_pct=%g submitted_take_profit_pct=%g quantity=%g",
+                self.spec.strategy_id, intent.take_profit_pct, max_take_profit_pct, quantity,
             )
             intent.take_profit_pct = max_take_profit_pct
         close_rejection = self._market_close_entry_rejection()
@@ -815,6 +831,10 @@ def load_live_runner_configuration(
 
     raw_strategy_entries = _strategy_entries(payload)
     telegram_token_path = payload.get("telegram_token")
+    reserve_paths = payload.get("bnb_reserve_paths", [])
+    if not isinstance(reserve_paths, list) or (reserve_paths and not telegram_token_path):
+        raise ValueError("bnb_reserve_paths requires a list of Binance directories and Telegram credentials")
+    reserve_paths = {os.path.realpath(_resolve_path(config_path, path)) for path in reserve_paths}
     backup_reminder = payload.get("backup_reminder", False)
     if not isinstance(backup_reminder, bool):
         raise TypeError("backup_reminder must be a JSON boolean")
@@ -822,30 +842,23 @@ def load_live_runner_configuration(
         raise ValueError("backup_reminder requires telegram_token")
     strategy_entries: list[LiveStrategySpec] = []
     strategies_by_report: dict[str, list[LiveStrategySpec]] = {}
+    validate_strategy_ids(raw_strategy_entries)
     for raw_entry in raw_strategy_entries:
-        if "instance_id" in raw_entry or "strategy_id" in raw_entry:
-            raise ValueError("Instance identity is generated; do not configure an ID")
-        instance_id = str(raw_entry.get("hash", ""))
+        strategy_id = raw_entry["strategy_id"]
         entry = dict(raw_entry)
-        if str(entry.get("venue", "")).strip().casefold() == "ctrader":
-            if "account_id" in entry:
-                raise ValueError("cTrader account_id is resolved at runtime; remove it from configuration")
-            account_id = ""
-        else:
-            account_id = entry.get("account_id")
-            if isinstance(account_id, bool) or not isinstance(account_id, (str, int)) or not str(account_id).strip():
-                raise ValueError("Live strategy requires a nonempty account_id")
+        if "account_id" in entry:
+            raise ValueError(f"Remove account_id from {strategy_id}, account identity is resolved automatically")
         run_live = entry["run_live"]
         compound = entry.get("compound", True)
         enable = entry.get("enable", True)
         if not isinstance(run_live, bool):
-            raise TypeError(f"Live strategy {instance_id!r} run_live must be a JSON boolean")
+            raise TypeError(f"Live strategy {strategy_id!r} run_live must be a JSON boolean")
         if not run_live:
             continue
         if not isinstance(compound, bool):
-            raise TypeError(f"Live strategy {instance_id!r} compound must be a JSON boolean")
+            raise TypeError(f"Live strategy {strategy_id!r} compound must be a JSON boolean")
         if not isinstance(enable, bool):
-            raise TypeError(f"Live strategy {instance_id!r} enable must be a JSON boolean")
+            raise TypeError(f"Live strategy {strategy_id!r} enable must be a JSON boolean")
         hash_id = entry["hash"]
         report_path = _resolve_path(config_path, entry["config_path"])
         if not report_path.lower().endswith(".jsonl"):
@@ -853,10 +866,18 @@ def load_live_runner_configuration(
         model_path = _resolve_path(config_path, entry["model_path"])
         if not os.path.isdir(model_path):
             raise FileNotFoundError(f"Model artifact directory not found: {model_path}")
+        venue_config = _parse_venue_config(config_path, entry, telegram_token_path=telegram_token_path)
+        account_id = ""
+        if venue_config.venue in API_KEY_FILES:
+            account_id = resolve_crypto_account_id(venue_config.venue, venue_config.path)
+        elif venue_config.venue == "mt5":
+            account_id = str(venue_config.login)
         strategy_entries.append(
             LiveStrategySpec(
-                instance_id=instance_id,
-                account_id=str(account_id).strip(),
+                strategy_id=strategy_id,
+                account_id=account_id,
+                capital_transfers=tuple(entry.get("capital_transfers", ())),
+                bnb_reserve=venue_config.venue == "binance" and venue_config.path in reserve_paths,
                 hash_id=hash_id,
                 run_live=run_live,
                 model_path=model_path,
@@ -864,11 +885,7 @@ def load_live_runner_configuration(
                 compound=compound,
                 enable=enable,
                 broker_config=BrokerConfig(**entry["broker_config"]),
-                venue_config=_parse_venue_config(
-                    config_path,
-                    entry,
-                    telegram_token_path=telegram_token_path,
-                ),
+                venue_config=venue_config,
             )
         )
 
@@ -877,18 +894,10 @@ def load_live_runner_configuration(
     if not strategy_entries:
         raise ValueError("Live configuration contains no run_live strategies")
 
+    if reserve_paths - {s.venue_config.path for s in strategy_entries if s.bnb_reserve}:
+        raise ValueError("Unmatched Binance reserve directory")
     for report_path, specs in strategies_by_report.items():
         load_params_from_report(specs, report_path)
-
-    identities = set()
-    for spec in strategy_entries:
-        account_key = (str(spec.venue_config.trader_login)
-                       if spec.venue_config.venue == "ctrader" else spec.account_id)
-        spec.instance_id = instance_key(spec.venue_config.venue, account_key,
-                                        spec.base_define.symbol, spec.base_define.interval, spec.hash_id)
-        if spec.instance_id in identities:
-            raise ValueError(f"Duplicate live instance: {spec.instance_id}")
-        identities.add(spec.instance_id)
 
     monitoring = monitoring_config_from_mapping(
         payload.get("monitoring"),
@@ -1023,15 +1032,12 @@ class LiveRunner:
         self._payout_reminder: CTraderPayoutReminder | None = None
         self._market_schedule_stop = threading.Event()
         self._market_schedule_thread: threading.Thread | None = None
-        self._daily_bitget = (
-            DailyBitgetUpdate(
+        self._daily_history = (
+            DailyHistoryUpdate(
                 config_path, self.output_dir, self.runner_id, self.logger,
                 is_idle=self._trading_is_idle,
             )
-            if config_path and self.output_dir and any(
-                spec.enable and spec.run_live and spec.venue_config.venue == "bitget"
-                for spec in specs
-            ) else None
+            if config_path and self.output_dir else None
         )
         self._live_registry: LiveStateRegistry | None = None
         self._monitoring_service: LiveMonitoringService | None = None
@@ -1045,6 +1051,7 @@ class LiveRunner:
         self.feed_groups: list[FeedGroup] = []
         self._events: queue.Queue[RunnerEvent | None] = queue.Queue()
         self._calculation_lock = threading.RLock()
+        self._crypto_accounts = []
         self._account_execution = AccountExecution(self.logger)
         self._failure_notifications = ExecutionFailureNotifications(self.runner_id, self.logger)
         self.data_check_timer = None
@@ -1190,19 +1197,15 @@ class LiveRunner:
                     owners = json.load(handle)
                 if not isinstance(owners, dict) or not all(isinstance(v, str) and v for v in owners.values()):
                     raise ValueError("Invalid exchange order ownership mapping")
-                if spec.instance_id in owners:
-                    return owners[spec.instance_id]
-        return spec.instance_id
+                if spec.strategy_id in owners:
+                    return owners[spec.strategy_id]
+        return spec.strategy_id
 
     @staticmethod
-    def _bind_ctrader_account(spec: LiveStrategySpec, account_id, logger) -> None:
+    def _bind_ctrader_account(spec: LiveStrategySpec, account_id) -> None:
         if isinstance(account_id, bool) or not str(account_id).isdigit() or int(account_id) <= 0:
             raise ValueError("Resolved cTrader account ID must be a positive integer")
         spec.account_id = str(int(account_id))
-        spec.instance_id = instance_key("ctrader", str(spec.venue_config.trader_login),
-                                        spec.base_define.symbol, spec.base_define.interval, spec.hash_id)
-        if isinstance(logger, logging.LoggerAdapter):
-            logger.extra["instance_id"] = spec.instance_id
 
     def _create_venue(self, spec: LiveStrategySpec, logger: logging.Logger):
         config = spec.venue_config
@@ -1240,9 +1243,7 @@ class LiveRunner:
                 self.logger,
             )
             account_id, environment = discovery_connection.resolve_account(config.trader_login)
-            self._bind_ctrader_account(spec, account_id, logger)
-            if any(pipeline.spec.instance_id == spec.instance_id for pipeline in self.strategy_pipelines):
-                raise ValueError(f"Duplicate live instance after account resolution: {spec.instance_id}")
+            self._bind_ctrader_account(spec, account_id)
             logger.info(
                 "cTrader account route resolved | trader_login=%s account=%s environment=%s",
                 config.trader_login,
@@ -1274,6 +1275,7 @@ class LiveRunner:
                 spec.base_define.symbol,
                 self._order_owner(spec),
                 logger=logger,
+                managed=True,
             )
         if config.venue == "bitget":
             from trade.venue.live.bitget.bitget_venue import BitgetVenue
@@ -1309,9 +1311,9 @@ class LiveRunner:
     def _create_strategy(spec: LiveStrategySpec, venue: VenueBase):
         from trade.strategy.strategy_bbm import BbmSignalStrategy, BbmStrategyConfig
 
-        equity = float(venue.get_account_equity())
+        equity = float(venue.account.initial if isinstance(venue, LogicalVenue) else venue.get_account_equity())
         if equity <= 0:
-            raise RuntimeError("Venue returned invalid account equity for " f"{spec.instance_id} ({spec.hash_id})")
+            raise RuntimeError("Venue returned invalid account equity for " f"{spec.strategy_id} ({spec.hash_id})")
         leverage = float(spec.broker_config.leverage)
         data_interval_ms = common.get_interval_ms(spec.base_define.interval)
 
@@ -1323,7 +1325,7 @@ class LiveRunner:
                 logger = logging.getLogger("trade")
                 logger.warning(
                     "Open position has no opening timestamp | strategy=%s hash=%s",
-                    spec.instance_id,
+                    spec.strategy_id,
                     spec.hash_id,
                 )
             else:
@@ -1378,23 +1380,21 @@ class LiveRunner:
             raise ValueError(
                 "cTrader account balance is outside the configured initial_equity "
                 "tolerance: "
-                f"strategy={spec.instance_id!r}, initial_equity={initial_equity:g}, "
+                f"strategy={spec.strategy_id!r}, initial_equity={initial_equity:g}, "
                 f"actual_balance={actual_balance:g}, "
                 f"allowed_range=[{lower_balance:g}, {upper_balance:g}]"
             )
         return actual_balance
 
     def _build(self, specs: list[LiveStrategySpec]) -> None:
-        active_ids = [spec.instance_id for spec in specs if spec.run_live]
-        if len(active_ids) != len(set(active_ids)):
-            raise ValueError("Duplicate live instance")
+        validate_strategy_ids([{"strategy_id": spec.strategy_id} for spec in specs])
         grouped_pipelines: list[tuple[common.MarketDataSourceConfig, list[StrategyPipeline]]] = []
 
         for spec in specs:
             if not spec.run_live:
                 self.logger.info(
                     "Non-live strategy skipped | id=%s hash=%s",
-                    spec.instance_id,
+                    spec.strategy_id,
                     spec.hash_id,
                 )
                 continue
@@ -1403,13 +1403,13 @@ class LiveRunner:
                 hold_bars = getattr(spec.strategy_config, "fixed_hold_bars", None)
                 if type(hold_bars) is not int or hold_bars <= 0:
                     raise ValueError(
-                        f"cTrader account-stage strategy {spec.instance_id} requires positive integer fixed_hold_bars"
+                        f"cTrader account-stage strategy {spec.strategy_id} requires positive integer fixed_hold_bars"
                     )
 
             strategy_logger = StrategyLoggerAdapter(
                 self.logger,
                 {
-                    "instance_id": spec.instance_id,
+                    "strategy_id": spec.strategy_id,
                     "hash": spec.hash_id,
                     "symbol": spec.base_define.symbol,
                 },
@@ -1442,20 +1442,20 @@ class LiveRunner:
                     actual_account = str(venue.get_execution_account_id())
                     if spec.account_id and actual_account != spec.account_id:
                         raise ValueError("cTrader account changed between discovery and venue initialization")
-                    self._bind_ctrader_account(spec, actual_account, strategy_logger)
-                if any(pipeline.spec.instance_id == spec.instance_id for pipeline in self.strategy_pipelines):
-                    raise ValueError(f"Duplicate live instance after account resolution: {spec.instance_id}")
+                    self._bind_ctrader_account(spec, actual_account)
                 if getattr(spec, "account_id", "") and not isinstance(venue, MockVenue):
                     actual_account = str(venue.get_execution_account_id())
                     if actual_account != spec.account_id:
-                        raise ValueError(f"Configured account does not match venue for {spec.instance_id}")
+                        raise ValueError(f"Credential identity changed during startup for {spec.strategy_id}")
                 startup_balance = self._validate_ctrader_initial_balance(spec, venue)
                 notifier = self._notify_factory(spec, strategy_logger)
-                strategy = self._create_strategy(spec, venue)
-                strategy.logger = strategy_logger
+                strategy = None
+                if not isinstance(venue, CryptoExchangeVenue):
+                    strategy = self._create_strategy(spec, venue)
+                    strategy.logger = strategy_logger
                 self.logger.info(
-                    "Strategy created | id=%s hash=%s venue=%s",
-                    spec.instance_id,
+                    "Venue created | id=%s hash=%s venue=%s",
+                    spec.strategy_id,
                     spec.hash_id,
                     type(venue).__name__,
                 )
@@ -1468,7 +1468,7 @@ class LiveRunner:
                     except Exception:
                         self.logger.exception(
                             "Venue cleanup failed during construction: %s",
-                            spec.instance_id,
+                            spec.strategy_id,
                         )
                 raise
 
@@ -1489,6 +1489,22 @@ class LiveRunner:
 
         if not self.strategy_pipelines:
             raise ValueError("LiveRunner requires at least one run_live strategy")
+
+        crypto = {}
+        for pipeline in self.strategy_pipelines:
+            if isinstance(pipeline.venue, CryptoExchangeVenue):
+                spec = pipeline.spec
+                crypto.setdefault((spec.venue_config.venue, spec.account_id), []).append(pipeline)
+        for pipelines in crypto.values():
+            if not self.output_dir:
+                raise ValueError("Live crypto accounts require a persistent runner directory")
+            manager = CryptoAccountManager(self.output_dir, pipelines)
+            self._crypto_accounts.append(manager)
+            manager.initialize()
+            for pipeline in pipelines:
+                pipeline.venue = LogicalVenue(manager, pipeline.spec.strategy_id)
+                pipeline.strategy = self._create_strategy(pipeline.spec, pipeline.venue)
+                pipeline.strategy.logger = pipeline.venue.logger
 
         for market_config, pipelines in grouped_pipelines:
             required_bars = max(pipeline.required_bars for pipeline in pipelines)
@@ -1544,20 +1560,20 @@ class LiveRunner:
             connection, affected, event, reason,
         )
 
-    def set_strategy_enabled(self, instance_id: str, enable: bool) -> None:
+    def set_strategy_enabled(self, strategy_id: str, enable: bool) -> None:
         """Enable or disable one constructed strategy while the runner is active."""
 
         if not isinstance(enable, bool):
             raise TypeError("Strategy enable must be a boolean")
-        matches = [pipeline for pipeline in self.strategy_pipelines if pipeline.spec.instance_id == instance_id]
+        matches = [pipeline for pipeline in self.strategy_pipelines if pipeline.spec.strategy_id == strategy_id]
         if not matches:
-            raise KeyError(f"Unknown live strategy ID: {instance_id!r}")
+            raise KeyError(f"Unknown live strategy ID: {strategy_id!r}")
         if len(matches) > 1:
-            raise ValueError(f"Duplicate live strategy ID: {instance_id!r}")
+            raise ValueError(f"Duplicate live strategy ID: {strategy_id!r}")
         matches[0].set_enabled(enable)
         self.logger.info(
-            "Live strategy runtime state changed | instance_id=%s enable=%s",
-            instance_id,
+            "Live strategy runtime state changed | strategy_id=%s enable=%s",
+            strategy_id,
             enable,
         )
 
@@ -1658,7 +1674,7 @@ class LiveRunner:
                         continue
                     message = (
                         "WARNING: Candle missing at DATA_CHECK | "
-                        f"instance_id={pipeline.spec.instance_id} hash={pipeline.spec.hash_id} "
+                        f"strategy_id={pipeline.spec.strategy_id} hash={pipeline.spec.hash_id} "
                         f"symbol={group.market_config.symbol} interval={group.market_config.interval} "
                         f"expected_open_time_utc={_format_utc_ms(expected_open_time_ms)} "
                         f"last_processed_open_time_utc={_format_utc_ms(last_processed_candle_open_time_ms)} "
@@ -1669,6 +1685,12 @@ class LiveRunner:
         # Queue every missing candle and schedule the next check before network I/O.
         for pipeline, message in notifications:
             self._send_warning(pipeline, message, "DATA_CHECK")
+
+    @staticmethod
+    def _sync_startup_leverage(managers):
+        targets = [target for manager in managers for target in manager.startup_leverage_targets()]
+        for adapter, target in targets:
+            adapter.ensure_leverage(target)
 
     def initialize(self) -> None:
         if self._closed:
@@ -1715,6 +1737,11 @@ class LiveRunner:
                 self.strategy_pipelines,
             )
 
+            if self._daily_history is not None:
+                self._daily_history.register(self.strategy_pipelines)
+
+        self._sync_startup_leverage(self._crypto_accounts)
+
         ctrader_venues = {}
         for pipeline in self.strategy_pipelines:
             venue = pipeline.venue
@@ -1728,6 +1755,10 @@ class LiveRunner:
                 lambda open_time_ms, target=group: self._receive_closed_candle(target, open_time_ms)
             )
         self._start_data_check_timer()
+        for manager in self._crypto_accounts:
+            manager.worker.start()
+            if manager.bnb:
+                manager.bnb.start()
         self._initialized = True
         if ctrader_venues:
             self._market_schedule_thread = threading.Thread(
@@ -1842,8 +1873,8 @@ class LiveRunner:
                 if self._closed:
                     return
                 self.logger.exception(
-                    "cTrader market-close check could not be queued | instance_id=%s",
-                    pipeline.spec.instance_id,
+                    "cTrader market-close check could not be queued | strategy_id=%s",
+                    pipeline.spec.strategy_id,
                 )
                 if deadline is None or self._market_schedule_stop.wait(1):
                     return
@@ -1881,8 +1912,8 @@ class LiveRunner:
             self._record_execution(pipeline, report)
             if report is not None:
                 self.logger.info(
-                    "cTrader market-close exit | instance_id=%s remaining_seconds=%.3f status=%s",
-                    pipeline.spec.instance_id, remaining_seconds, report.status,
+                    "cTrader market-close exit | strategy_id=%s remaining_seconds=%.3f status=%s",
+                    pipeline.spec.strategy_id, remaining_seconds, report.status,
                 )
             if time.monotonic() >= deadline:
                 raise TimeoutError("Market-close window expired with an unconfirmed exit")
@@ -1890,7 +1921,7 @@ class LiveRunner:
             return
         except Exception as exc:
             self.logger.exception(
-                "cTrader market-close check or exit failed | instance_id=%s", pipeline.spec.instance_id,
+                "cTrader market-close check or exit failed | strategy_id=%s", pipeline.spec.strategy_id,
             )
             self._failure_notifications.notify(
                 pipeline, execution_id=f"market-close-{cycle_ms}", status="failed",
@@ -1926,7 +1957,7 @@ class LiveRunner:
         queued_at = time.monotonic()
 
         def execute():
-            with StageTiming(self.logger, "account_execution", pipeline.spec.instance_id, candle_at,
+            with StageTiming(self.logger, "account_execution", pipeline.spec.strategy_id, candle_at,
                              received_monotonic=received, queued_monotonic=queued_at) as timing:
                 timing.outcome = "skipped"
                 if self._closed or not pipeline_can_trade(pipeline, received):
@@ -1946,8 +1977,8 @@ class LiveRunner:
                     record_status("failed", "Strategy execution failed; see runner logs")
                     self.logger.exception(
                         "Strategy dispatch or recording failed; skipping candle without retry | "
-                        "instance_id=%s hash=%s symbol=%s open_time_utc=%s",
-                        pipeline.spec.instance_id, pipeline.spec.hash_id,
+                        "strategy_id=%s hash=%s symbol=%s open_time_utc=%s",
+                        pipeline.spec.strategy_id, pipeline.spec.hash_id,
                         pipeline.spec.base_define.symbol, candle_at.isoformat(),
                     )
                     if not pipeline_can_trade(pipeline, received):
@@ -1968,8 +1999,8 @@ class LiveRunner:
                 status="failed", reason="Execution queue unavailable", event_at=candle_at,
             )
             self.logger.exception(
-                "Strategy task rejected; execution queue unavailable | instance_id=%s",
-                pipeline.spec.instance_id,
+                "Strategy task rejected; execution queue unavailable | strategy_id=%s",
+                pipeline.spec.strategy_id,
             )
             return None
 
@@ -2011,9 +2042,9 @@ class LiveRunner:
         try:
             notifier = pipeline.notifier
             if notifier is None or not notifier.send(message):
-                self.logger.error("%s warning delivery failed | instance_id=%s", category, pipeline.spec.instance_id)
+                self.logger.error("%s warning delivery failed | strategy_id=%s", category, pipeline.spec.strategy_id)
         except Exception:
-            self.logger.exception("%s warning delivery failed | instance_id=%s", category, pipeline.spec.instance_id)
+            self.logger.exception("%s warning delivery failed | strategy_id=%s", category, pipeline.spec.strategy_id)
 
     def _skip_expired_market(
         self,
@@ -2028,7 +2059,7 @@ class LiveRunner:
             return False
         message = (
             "WARNING: Strategy execution skipped because market data is too old | "
-            f"instance_id={pipeline.spec.instance_id} hash={pipeline.spec.hash_id} "
+            f"strategy_id={pipeline.spec.strategy_id} hash={pipeline.spec.hash_id} "
             f"symbol={pipeline.spec.base_define.symbol} "
             f"candle_open_time_utc={candle_open_time_utc.isoformat()} "
             f"receipt_age_seconds={age_seconds:.3f} "
@@ -2077,12 +2108,12 @@ class LiveRunner:
             and int(candle_open_time_utc.timestamp() * 1000) == pipeline.market_close_exit_cycle_ms
         ):
             return None
-        with StageTiming(self.logger, "dispatch", pipeline.spec.instance_id, candle_open_time_utc) as timing:
+        with StageTiming(self.logger, "dispatch", pipeline.spec.strategy_id, candle_open_time_utc) as timing:
             timing.outcome = "skipped"
             receipt = time.monotonic() if received_monotonic is None else received_monotonic
             if not pipeline_can_trade(pipeline, receipt) or self._skip_expired_market(pipeline, candle_open_time_utc, received_monotonic):
                 return None
-            if isinstance(pipeline.venue, CTraderVenue):
+            if isinstance(pipeline.venue, (CTraderVenue, LogicalVenue)):
                 position, account = timing.call("account_snapshot", pipeline.venue.get_execution_state)
             else:
                 position = timing.call("position", pipeline.venue.get_current_state)
@@ -2128,7 +2159,7 @@ class LiveRunner:
             timing.call("execution_record", self._record_execution, pipeline, execution_report)
             self.logger.info(
                 "Strategy processed | id=%s hash=%s symbol=%s signal=%s action=%s",
-                pipeline.spec.instance_id,
+                pipeline.spec.strategy_id,
                 pipeline.spec.hash_id,
                 pipeline.spec.base_define.symbol,
                 market.signal.name,
@@ -2161,9 +2192,9 @@ class LiveRunner:
             venue_symbol = pipeline.venue.get_execution_symbol()
             recorder.record(
                 report,
-                instance_id=pipeline.spec.instance_id,
+                strategy_id=pipeline.spec.strategy_id,
                 strategy_hash=pipeline.spec.hash_id,
-                venue=type(pipeline.venue).__name__,
+                venue=pipeline.spec.venue_config.venue,
                 **self._trace_account_fields(pipeline),
                 strategy_symbol=pipeline.spec.base_define.symbol,
                 venue_symbol=venue_symbol,
@@ -2171,7 +2202,7 @@ class LiveRunner:
         except Exception:
             self.logger.exception(
                 "Live execution trace enqueue failed | strategy=%s",
-                pipeline.spec.instance_id,
+                pipeline.spec.strategy_id,
             )
         finally:
             activate = getattr(
@@ -2194,9 +2225,9 @@ class LiveRunner:
         try:
             recorder.record_event(
                 event,
-                instance_id=pipeline.spec.instance_id,
+                strategy_id=pipeline.spec.strategy_id,
                 strategy_hash=pipeline.spec.hash_id,
-                venue=type(pipeline.venue).__name__,
+                venue=pipeline.spec.venue_config.venue,
                 **self._trace_account_fields(pipeline),
                 strategy_symbol=pipeline.spec.base_define.symbol,
                 venue_symbol=pipeline.venue.get_execution_symbol(),
@@ -2204,7 +2235,7 @@ class LiveRunner:
         except Exception:
             self.logger.exception(
                 "Live execution event trace enqueue failed | strategy=%s",
-                pipeline.spec.instance_id,
+                pipeline.spec.strategy_id,
             )
 
     def _reconcile_execution_events(self) -> None:
@@ -2222,14 +2253,14 @@ class LiveRunner:
                 if count:
                     self.logger.info(
                         "Live execution history reconciled | strategy=%s " "events=%s since_utc=%s",
-                        pipeline.spec.instance_id,
+                        pipeline.spec.strategy_id,
                         count,
                         since_utc.isoformat(),
                     )
             except Exception:
                 self.logger.exception(
                     "Live execution history reconciliation failed | strategy=%s",
-                    pipeline.spec.instance_id,
+                    pipeline.spec.strategy_id,
                 )
 
     def _record_live_cycle(
@@ -2256,7 +2287,7 @@ class LiveRunner:
         except Exception:
             self.logger.exception(
                 "Live UI cycle recording failed | strategy=%s",
-                pipeline.spec.instance_id,
+                pipeline.spec.strategy_id,
             )
 
     @staticmethod
@@ -2329,22 +2360,22 @@ class LiveRunner:
                         continue
                     if self._skip_expired_market(pipeline, candle_open_time_utc, received_monotonic):
                         continue
-                    with StageTiming(self.logger, "calculation", pipeline.spec.instance_id,
+                    with StageTiming(self.logger, "calculation", pipeline.spec.strategy_id,
                                      candle_open_time_utc, received_monotonic=received_monotonic) as timing:
                         try:
                             prepared = timing.call("prepare", _prepare_market_frame, frame, pipeline.spec.base_define)
                             features = timing.call("features", pipeline.feature_factory.generate, prepared)
                             predicted = timing.call("inference", self._predict, pipeline, features)
                             latest_prediction = predicted.iloc[-1]
-                            trace_predictions[pipeline.spec.instance_id] = latest_prediction.copy()
+                            trace_predictions[pipeline.spec.strategy_id] = latest_prediction.copy()
                             if self._prediction_callback is not None:
                                 timing.call("prediction_callback", self._prediction_callback, pipeline, candle_open_time_ms, latest_prediction.copy())
                             market = timing.call("market_view", _market_view, predicted)
                         except Exception:
                             timing.outcome = "invalid"
                             self.logger.exception(
-                                "Market preparation failed; dispatching INVALID | instance_id=%s hash=%s symbol=%s",
-                                pipeline.spec.instance_id,
+                                "Market preparation failed; dispatching INVALID | strategy_id=%s hash=%s symbol=%s",
+                                pipeline.spec.strategy_id,
                                 pipeline.spec.hash_id,
                                 pipeline.spec.base_define.symbol,
                             )
@@ -2353,8 +2384,8 @@ class LiveRunner:
                                 latest_prediction = pd.Series({"pred": Signal.INVALID.value})
                             except Exception:
                                 self.logger.exception(
-                                    "Invalid market preparation failed; skipping candle | instance_id=%s hash=%s symbol=%s",
-                                    pipeline.spec.instance_id,
+                                    "Invalid market preparation failed; skipping candle | strategy_id=%s hash=%s symbol=%s",
+                                    pipeline.spec.strategy_id,
                                     pipeline.spec.hash_id,
                                     pipeline.spec.base_define.symbol,
                                 )
@@ -2458,8 +2489,8 @@ class LiveRunner:
         terminal_thread = None
         try:
             self.initialize()
-            if self._daily_bitget is not None:
-                self._daily_bitget.start()
+            if self._daily_history is not None:
+                self._daily_history.start()
             if self._backup_reminder is not None:
                 self._backup_reminder.start()
             self.logger.info("Live runner started")
@@ -2512,9 +2543,9 @@ class LiveRunner:
         payout_reminder = getattr(self, "_payout_reminder", None)
         if payout_reminder is not None:
             payout_reminder.close()
-        daily_bitget = getattr(self, "_daily_bitget", None)
-        if daily_bitget is not None:
-            daily_bitget.close()
+        daily_history = getattr(self, "_daily_history", None)
+        if daily_history is not None:
+            daily_history.close()
         if self.data_check_timer is not None:
             self.data_check_timer.cancel()
             self.data_check_timer = None
@@ -2538,13 +2569,16 @@ class LiveRunner:
             self._prediction_trace = None
         for pipeline in self.strategy_pipelines:
             try:
-                pipeline.strategy.finalize()
+                if pipeline.strategy is not None:
+                    pipeline.strategy.finalize()
             except Exception:
                 self.logger.exception(
                     "Strategy finalization failed: %s",
-                    pipeline.spec.instance_id,
+                    pipeline.spec.strategy_id,
                 )
 
+        for manager in getattr(self, "_crypto_accounts", ()):
+            manager.close()
         closed = set()
         for pipeline in self.strategy_pipelines:
             venue = pipeline.venue
@@ -2558,7 +2592,7 @@ class LiveRunner:
                 except Exception:
                     self.logger.exception(
                         "Venue shutdown failed: %s",
-                        pipeline.spec.instance_id,
+                        pipeline.spec.strategy_id,
                     )
 
         for connection_key, connection in getattr(

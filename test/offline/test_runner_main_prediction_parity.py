@@ -52,7 +52,7 @@ def refine_mismatches(output_dir):
     for record in summary["strategies"]:
         if not record["capture_vs_batch"]["mismatched_rows"]:
             continue
-        identity = record["instance_id"]
+        identity = record["strategy_id"]
         trace_path = output / "input_snapshot" / Path(record["trace"]).name
         if digest(trace_path) != record["trace_sha256"]:
             raise ValueError(f"Trace snapshot changed: {trace_path}")
@@ -62,7 +62,7 @@ def refine_mismatches(output_dir):
         trace = pd.read_csv(trace_path, float_precision="round_trip")
         detail = pd.read_csv(output / f"{identity}.csv", float_precision="round_trip")
         mismatches = detail.loc[~detail.matches]
-        _, _, _, interval, model_hash = identity.split("|")
+        interval, model_hash = record["interval"], record["hash_id"]
         spec = SimpleNamespace(
             model_path=record["model_path"], device="cpu", hash_id=model_hash)
         report_path = Path(record["model_path"]).parent.parent / "compare_reports.jsonl"
@@ -86,7 +86,7 @@ def refine_mismatches(output_dir):
             offline, _ = model.predict_with_ds(dataset, window, is_live=False,
                                                batch_size=1, diff_thresh=None)
             offline_one = offline.iloc[-1]
-            row = {"instance_id": identity, "close_time_ms_utc": int(mismatch.close_time_ms_utc)}
+            row = {"strategy_id": identity, "close_time_ms_utc": int(mismatch.close_time_ms_utc)}
             for c in PREDICTION_COLUMNS:
                 row[f"{c}_capture"] = float(mismatch[f"{c}_live"])
                 row[f"{c}_batch"] = float(mismatch[f"{c}_backtest"])
@@ -120,7 +120,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", default="LiveTrading/live_config.json")
     parser.add_argument("--trace-dir", required=True)
-    parser.add_argument("--archive-root", default="LiveTrading/market")
     parser.add_argument("--output-dir", required=True)
     parser.add_argument("--replay-samples", type=int, default=8)
     parser.add_argument("--batch-size", type=int, default=128)
@@ -131,7 +130,6 @@ def main():
     output = Path(args.output_dir)
     output.mkdir(parents=True, exist_ok=True)
     specs = load_live_strategy_specs(args.config)
-    archive = Path(args.archive_root)
     summary = {
         "method": "All captured predictions versus full-history batch inference; sampled causal rolling-window LiveRunner._predict replay",
         "limitations": "Consolidated market data and currently preserved model artifacts; original startup states and historical artifact versions are not recoverable from these traces alone",
@@ -162,25 +160,12 @@ def main():
         ids = [c.removesuffix("__pred") for c in trace if c.endswith("__pred")]
         resolved = {}
         for identity in ids:
-            _, _, symbol, interval, model_hash = identity.split("|")
-            matches = [s for s in specs if s.hash_id == model_hash
-                       and s.base_define.symbol == symbol
-                       and s.base_define.interval == interval]
-            if matches:
-                resolved[identity] = replace(matches[0], instance_id=identity, device="cpu")
-                continue
-            candidates = list(archive.glob(f"**/models/{model_hash}"))
-            templates = [s for s in specs if s.base_define.symbol == symbol
-                         and s.base_define.interval == interval]
-            if len(candidates) == 1 and templates:
-                artifact = candidates[0]
-                spec = replace(templates[0], instance_id=identity, hash_id=model_hash,
-                               model_path=str(artifact.resolve()), device="cpu")
-                load_params_from_report([spec], str(artifact.parent.parent / "compare_reports.jsonl"))
-                resolved[identity] = spec
+            matches = [spec for spec in specs if spec.strategy_id == identity]
+            if len(matches) == 1:
+                resolved[identity] = replace(matches[0], device="cpu")
             else:
                 summary["unresolved"].append({
-                    "instance_id": identity,
+                    "strategy_id": identity,
                     "recorded_rows": int(trace[f"{identity}__pred"].notna().sum()),
                     "reason": "No uniquely matching preserved model artifact",
                 })
@@ -250,7 +235,8 @@ def main():
             replay_batch.to_csv(output / f"{identity}.replay_vs_batch.csv", index=False)
             replay_capture.to_csv(output / f"{identity}.replay_vs_capture.csv", index=False)
             record = {
-                "instance_id": identity, "symbol": spec.base_define.symbol,
+                "strategy_id": identity, "symbol": spec.base_define.symbol,
+                "interval": spec.base_define.interval, "venue": spec.venue_config.venue,
                 "hash_id": spec.hash_id, "model_path": spec.model_path,
                 "model_sha256": {str(p.relative_to(spec.model_path)): digest(p)
                                  for p in sorted(Path(spec.model_path).rglob("*"))
@@ -267,7 +253,7 @@ def main():
             }
             summary["strategies"].append(record)
             save()
-            print(json.dumps({k: record[k] for k in ["instance_id", "capture_vs_batch",
+            print(json.dumps({k: record[k] for k in ["strategy_id", "capture_vs_batch",
                                                    "sampled_replay_vs_batch"]}), flush=True)
     refine_mismatches(output)
     failed = any(s[k]["mismatched_rows"] for s in summary["strategies"]

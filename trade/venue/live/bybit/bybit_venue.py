@@ -1,4 +1,3 @@
-import hashlib
 import itertools
 import logging
 import math
@@ -14,6 +13,7 @@ from decimal import Decimal, ROUND_DOWN
 current_work_dir = os.path.dirname(__file__)
 sys.path.append(os.path.join(current_work_dir, "..", "..", "..", ".."))
 
+from trade.venue.live.account_identity import execution_account_id
 from trade.venue.live.bybit.bybit_engine import BybitEngine
 from trade.core.dashboard_base import (
     AccountBalance,
@@ -25,10 +25,10 @@ from trade.core.dashboard_base import (
 )
 from trade.core.execution import ExecutionEvent, ExecutionFill, ExecutionOrder
 from trade.core.protocol import ActionType, OrderType, PositionDir, PositionView
-from trade.core.venue_base import VenueBase
+from trade.venue.live.crypto_exchange_venue import CryptoExchangeVenue, SubmissionRejected
 
 
-class BybitVenue(VenueBase, AccountDashboard):
+class BybitVenue(CryptoExchangeVenue, AccountDashboard):
     def __init__(
         self,
         key_path,
@@ -44,7 +44,7 @@ class BybitVenue(VenueBase, AccountDashboard):
         self._execution_ids_by_client_order_id = {}
         self.logger = logger or logging.getLogger("BybitVenue")
         self.logger.info(f"BybitVenue key_path:{key_path} symbol {symbol}")
-        
+
         # Initialize precision info
         self.qty_step = 0.0
         self.tick_size = 0.0
@@ -52,11 +52,7 @@ class BybitVenue(VenueBase, AccountDashboard):
         self._init_symbol_info()
 
     def get_execution_account_id(self) -> str:
-        api_key = str(getattr(self.engine, "api_key", "") or "")
-        if not api_key:
-            return ""
-        digest = hashlib.sha256(api_key.encode("utf-8")).hexdigest()[:16]
-        return f"api-key-{digest}"
+        return execution_account_id("bybit", self.engine.api_key)
 
     def _new_order_link_id(
         self,
@@ -84,6 +80,7 @@ class BybitVenue(VenueBase, AccountDashboard):
         self.engine.ws_stream.order_stream(callback=self._on_order_event)
 
     def _on_order_event(self, message):
+        self.notify_account_change()
         for order in message.get("data", []):
             client_id = str(order.get("orderLinkId") or "")
             parent_id = str(order.get("parentOrderLinkId") or "")
@@ -255,7 +252,7 @@ class BybitVenue(VenueBase, AccountDashboard):
 
             if size == 0:
                 return PositionView()
-            
+
             direction = PositionDir.POSITIVE  if side == 'Buy' else PositionDir.NEGATIVE
             return PositionView(dir=direction, size=size, price=avg_price)
 
@@ -516,29 +513,85 @@ class BybitVenue(VenueBase, AccountDashboard):
                 symbol=self.symbol,
                 limit=50
             )
-            
+
             if res.get("retCode") != 0:
                 return None
-            
+
             executions = res["result"]["list"]
             if not executions:
                 return None
-            
+
             # Current position direction
             position = self.get_current_state()
             if position.dir == PositionDir.FLAT:
                 return None
-            
+
             target_side = "Buy" if position.dir == PositionDir.POSITIVE else "Sell"
-            
+
             # Find the most recent fill in the opening direction
             for exe in executions:
                 if exe["execType"] == "Trade" and exe["side"] == target_side:
                     ts = int(exe["execTime"])
                     return datetime.fromtimestamp(ts / 1000, tz=timezone.utc)
-            
+
             return None
 
         except Exception as e:
             self.logger.error(f"Failed to get position open time: {e}")
             return None
+
+    def require_hedge_mode(self):
+        rows = self.engine.http.get_positions(category="linear", symbol=self.symbol)["result"]["list"]
+        if not rows or any(int(row["positionIdx"]) not in (1, 2) for row in rows):
+            raise ValueError(f"Enable Bybit hedge mode for {self.symbol}")
+
+    def managed_orders(self):
+        clients = {}
+        cursor = ""
+        while True:
+            page = self.engine.http.get_open_orders(category="linear", symbol=self.symbol, cursor=cursor, limit=50)[
+                "result"
+            ]
+            clients.update({o["orderLinkId"]: str(o["orderId"]) for o in page["list"]})
+            cursor = page.get("nextPageCursor")
+            if not cursor:
+                return clients
+
+    def managed_submit(self, role, direction, quantity, client_id, trigger):
+        buy = (role == "open") == (direction == "long")
+        params = dict(
+            category="linear",
+            symbol=self.symbol,
+            side="Buy" if buy else "Sell",
+            qty=format(quantity, "f"),
+            orderType="Market",
+            orderLinkId=client_id,
+            positionIdx=1 if direction == "long" else 2,
+            reduceOnly=role != "open",
+        )
+        if trigger is not None:
+            tick = Decimal(str(self.tick_size))
+            params.update(
+                triggerBy="MarkPrice",
+                triggerPrice=format(trigger // tick * tick, "f"),
+                triggerDirection=1 if (role == "tp") == (direction == "long") else 2,
+            )
+        from pybit.exceptions import InvalidRequestError
+
+        try:
+            result = self.engine.http.place_order(**params)
+        except InvalidRequestError as exc:
+            if exc.status_code in (10000, 10014, 10016, 110072):
+                raise
+            raise SubmissionRejected(f"Bybit rejected {client_id}: {exc.status_code}") from exc
+        if result["retCode"]:
+            raise SubmissionRejected(f"Bybit rejected {client_id}: {result['retMsg']}")
+        result["_trace_client_order_id"] = client_id
+        result["_trace_submitted_quantity"] = float(quantity)
+        return str(result["result"]["orderId"]), result
+
+    def managed_cancel(self, client_id, order_id):
+        self.engine.http.cancel_order(category="linear", symbol=self.symbol, orderId=order_id)
+
+    def managed_client_id(self, role, execution_id):
+        return self._new_order_link_id(role, execution_id)

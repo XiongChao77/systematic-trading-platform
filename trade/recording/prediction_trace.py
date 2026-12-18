@@ -42,12 +42,12 @@ class PredictionTraceConfig:
             raise ValueError("prediction_trace.output_dir must not be empty")
 
 
-def strategy_prediction_column(instance_id: str, prediction: str) -> str:
+def strategy_prediction_column(strategy_id: str, prediction: str) -> str:
     """Return the stable wide-column name for one strategy prediction value."""
 
     if prediction not in PREDICTION_COLUMNS:
         raise ValueError(f"Unsupported prediction column: {prediction!r}")
-    return f"{instance_id}__{prediction}"
+    return f"{strategy_id}__{prediction}"
 
 
 def _safe_filename_part(value: Any) -> str:
@@ -74,21 +74,21 @@ class FeedPredictionTraceWriter:
     def __init__(
         self,
         path: str,
-        instance_ids: list[str],
+        strategy_ids: list[str],
     ) -> None:
-        if not instance_ids:
+        if not strategy_ids:
             raise ValueError("Prediction trace requires at least one strategy")
-        if len(set(instance_ids)) != len(instance_ids):
+        if len(set(strategy_ids)) != len(strategy_ids):
             raise ValueError("Prediction trace strategy IDs must be unique")
 
         self.path = os.path.abspath(path)
-        self.instance_ids = list(instance_ids)
+        self.strategy_ids = list(strategy_ids)
         self.fieldnames = [
             "is_warmup",
             *MARKET_COLUMNS,
             *[
-                strategy_prediction_column(instance_id, prediction)
-                for instance_id in self.instance_ids
+                strategy_prediction_column(strategy_id, prediction)
+                for strategy_id in self.strategy_ids
                 for prediction in PREDICTION_COLUMNS
             ],
         ]
@@ -154,13 +154,13 @@ class FeedPredictionTraceWriter:
             "is_warmup": "false",
             **self._market_values(row),
         }
-        for instance_id, prediction_row in predictions.items():
-            if instance_id not in self.instance_ids:
+        for strategy_id, prediction_row in predictions.items():
+            if strategy_id not in self.strategy_ids:
                 raise ValueError(
-                    f"Unknown prediction trace instance ID: {instance_id!r}"
+                    f"Unknown prediction trace strategy ID: {strategy_id!r}"
                 )
             for prediction in PREDICTION_COLUMNS:
-                record[strategy_prediction_column(instance_id, prediction)] = (
+                record[strategy_prediction_column(strategy_id, prediction)] = (
                     _csv_value(prediction_row.get(prediction))
                 )
         self._write_records([record])
@@ -237,7 +237,7 @@ class LivePredictionTraceRecorder:
                 path = os.path.join(os.path.abspath(config.output_dir), filename)
                 self._writers[id(group)] = FeedPredictionTraceWriter(
                     path,
-                    [pipeline.spec.instance_id for pipeline in group.pipelines],
+                    [pipeline.spec.strategy_id for pipeline in group.pipelines],
                 )
         except Exception:
             self.close()

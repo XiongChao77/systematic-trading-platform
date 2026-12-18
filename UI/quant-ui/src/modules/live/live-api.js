@@ -13,15 +13,15 @@ export function loadLiveStrategies({ viewerId, ...options } = {}) {
   return apiRequest(`/api/live/strategies?viewer_id=${encodeURIComponent(viewerId || "")}`, options);
 }
 
-export function loadLiveStrategy(instanceId, { viewerId, ...options } = {}) {
+export function loadLiveStrategy(strategyId, { viewerId, ...options } = {}) {
   return apiRequest(
-    `/api/live/strategies/${encodeURIComponent(instanceId)}?viewer_id=${encodeURIComponent(viewerId || "")}`,
+    `/api/live/strategies/${encodeURIComponent(strategyId)}?viewer_id=${encodeURIComponent(viewerId || "")}`,
     options,
   );
 }
 
-export function loadLiveStrategyCurve(instanceId, options) {
-  return apiRequest(`/api/live/strategies/${encodeURIComponent(instanceId)}/curve`, options);
+export function loadLiveStrategyCurve(strategyId, options) {
+  return apiRequest(`/api/live/strategies/${encodeURIComponent(strategyId)}/curve`, options);
 }
 
 export function releaseLiveViewer(viewerId) {

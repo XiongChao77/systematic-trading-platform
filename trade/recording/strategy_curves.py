@@ -1,13 +1,12 @@
 """Build per-strategy backtest and live curves from configured report artifacts."""
 
-from collections import Counter, defaultdict
+from collections import defaultdict
 from contextlib import closing
 from datetime import date, datetime, timedelta, timezone
 import json
 import logging
 from pathlib import Path
 from math import isfinite
-import sqlite3
 from tempfile import NamedTemporaryFile
 
 from experiment.report_service import (
@@ -17,46 +16,66 @@ from experiment.report_service import (
     load_report_details,
     materialize_period_report,
 )
-from trade.recording.archive_bitget import connect
-from trade.recording.report_bitget import bill_checkpoints, complete_bill_dates, day_stamp, report
+from trade.recording.history import connect
+from trade.recording.history_report import complete_bill_dates, day_stamp, report, strategy_coverage
+from trade.runner.identity import validate_strategy_ids
 
 
 CURVES_REPORT_NAME = "strategy_curves.json"
 LOGGER = logging.getLogger(__name__)
 
 
-def account_live_points(db, account, snapshots, earliest, settled_day):
+def strategy_live_points(db, strategy_id, baseline, settled_day):
+    """Read the full strategy series independently of the currently connected account."""
+    opening = baseline["initial_balance"]
+    launch = datetime.fromisoformat(baseline["start_time"]).astimezone(timezone.utc).date()
+    normalized = {}
+    for day, raw in db.execute(
+        "SELECT day,payload FROM utc_daily_equity WHERE strategy_id=? AND day<=? ORDER BY day",
+        (strategy_id, str(settled_day)),
+    ):
+        snapshot = json.loads(raw)
+        if "nav" in snapshot:
+            normalized[date.fromisoformat(day)] = float(snapshot["nav"])
     first_fill = db.execute(
-        """SELECT min(created_ms) FROM archive
-           WHERE stream='fills' AND account_id=? AND created_ms>=?""",
-        (account, day_stamp(earliest, timezone.utc)),
+        "SELECT min(created_ms) FROM archive WHERE strategy_id=? AND stream='fills'",
+        (strategy_id,),
     ).fetchone()[0]
-    if first_fill is None:
-        return None, []
-    launch = datetime.fromtimestamp(first_fill / 1000, timezone.utc).date()
-    real = {
-        date.fromisoformat(row["date"]): row["account_equity"][account]
-        for row in snapshots if account in row.get("account_equity", {})
-        and row["date"] >= str(launch)
+    points = {
+        date.fromisoformat(day): float(json.loads(payload)["equity"])
+        for day, payload in db.execute(
+            """SELECT day, payload FROM utc_daily_equity
+               WHERE strategy_id=? AND day<=? ORDER BY day""",
+            (strategy_id, str(settled_day)),
+        )
     }
+    if first_fill is not None:
+        first_trade = datetime.fromtimestamp(first_fill / 1000, timezone.utc).date()
+        launch = min(first_trade, min(points, default=first_trade))
+        # Use settled bills before the first daily valuation. Never replace a
+        # recorded equity observation with an account balance.
+        stop = min(points, default=settled_day + timedelta(days=1)) - timedelta(days=1)
+        if first_trade <= stop:
+            try:
+                coverage = strategy_coverage(
+                    db, [strategy_id], "bills", left_ms=first_fill,
+                    right_ms=day_stamp(stop + timedelta(days=1), timezone.utc),
+                )
+                first, last = complete_bill_dates(coverage, timezone.utc)
+                start, end = max(first_trade, first), min(stop, last)
+                if start <= end:
+                    rows, metrics = report(db, [strategy_id], timezone.utc, start, end)
+                    if metrics["opening_balance"] > 0:
+                        opening = metrics["opening_balance"]
+                        points.update((day, float(balance)) for day, balance, *_ in rows)
+            except ValueError as exc:
+                LOGGER.warning("Incomplete realized history for %s: %s", strategy_id, exc)
+    if not opening or opening <= 0:
+        raise ValueError("Strategy opening balance must be positive")
+    return str(launch), [{"time": str(day), "value": normalized.get(day, points[day] / opening)} for day in sorted(points)]
 
-    first, last = complete_bill_dates(bill_checkpoints(db, [account]), timezone.utc)
-    start = max(launch, first)
-    first_equity = min(real) if real else settled_day + timedelta(days=1)
-    end = min(settled_day, last, max(start, first_equity - timedelta(days=1)))
-    if start > end:
-        return str(launch), []
 
-    rows, metrics = report(db, [account], timezone.utc, start, end)
-    opening = metrics["opening_balance"]
-    if opening <= 0:
-        return str(launch), []
-    balances = [(day, float(balance)) for day, balance, *_ in rows if day < first_equity]
-    values = balances + sorted(real.items())
-    return str(launch), [{"time": str(day), "value": value / opening} for day, value in values]
-
-
-def strategy_curve(record, root, db, account, snapshots, earliest, settled_day):
+def strategy_curve(record, root, db, strategy_id, baseline, settled_day):
     details = load_report_details(record, root)
     periods = [
         materialize_period_report(record.raw, period, details)
@@ -64,11 +83,7 @@ def strategy_curve(record, root, db, account, snapshots, earliest, settled_day):
     ]
     daily = combine_daily_account(*periods)
     backtest = {str(row["date"])[:10]: row["end_equity"] for row in daily if isfinite(row["end_equity"])}
-    try:
-        launch, live = account_live_points(db, account, snapshots, earliest, settled_day)
-    except (ValueError, sqlite3.Error) as exc:
-        LOGGER.warning("Live strategy valuation unavailable for %s: %s", account, exc)
-        launch, live = None, []
+    launch, live = strategy_live_points(db, strategy_id, baseline, settled_day)
     backtest_points = [
         {"time": day, "value": backtest[day]} for day in sorted(backtest)
         if launch is None or day < launch
@@ -84,21 +99,15 @@ def strategy_curve(record, root, db, account, snapshots, earliest, settled_day):
     }
 
 
-def publish_strategy_curves(directory, config_path, accounts, snapshots, earliest, settled_day):
+def publish_strategy_curves(directory, config_path, settled_day):
     config = json.loads(config_path.read_text(encoding="utf-8"))
-    entries = [
-        entry for entry in config["strategy"]
-        if entry["venue"].strip().casefold() == "bitget"
-        and str(entry["account_id"]).strip() in accounts
-        and entry.get("enable", True) and entry.get("run_live")
-    ]
-    account_counts = Counter(str(entry["account_id"]).strip() for entry in entries)
+    validate_strategy_ids(config["strategy"])
+    baselines = json.loads((directory / "initial.json").read_text(encoding="utf-8"))
     by_report = defaultdict(list)
-    for entry in entries:
-        account = str(entry["account_id"]).strip()
-        if account_counts[account] == 1:
+    for entry in config["strategy"]:
+        if entry["strategy_id"] in baselines:
             path = (config_path.resolve().parent / entry["config_path"]).resolve()
-            by_report[path].append((account, entry["hash"]))
+            by_report[path].append((entry["strategy_id"], entry["hash"]))
 
     curves = {}
     with closing(connect(directory / "history.sqlite3")) as db:
@@ -114,10 +123,10 @@ def publish_strategy_curves(directory, config_path, accounts, snapshots, earlies
             records = {}
             for record in dataset.records:
                 records.setdefault(record.raw["params"].get("hash"), record)
-            for account, strategy_hash in strategies:
+            for strategy_id, strategy_hash in strategies:
                 try:
-                    curves[account] = strategy_curve(
-                        records[strategy_hash], path.parent, db, account, snapshots, earliest, settled_day,
+                    curves[strategy_id] = strategy_curve(
+                        records[strategy_hash], path.parent, db, strategy_id, baselines[strategy_id], settled_day,
                     )
                 except (KeyError, ValueError, OSError) as exc:
                     LOGGER.warning("Cannot build equity curve for strategy %s: %s", strategy_hash, exc)

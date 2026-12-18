@@ -135,7 +135,7 @@ def test_live_entry_keeps_initial_risk_and_caps_margin_by_balance(
             stop_loss_short=1.0),
         init_equity=5000.0, data_interval_ms=900000, leverage=1.0,
     )
-    spec = SimpleNamespace(instance_id="balance-entry", hash_id="strategy",
+    spec = SimpleNamespace(strategy_id="balance-entry", hash_id="strategy",
         base_define=SimpleNamespace(symbol="ETHUSDT"),
         broker_config=SimpleNamespace(initial_equity=5000.0, commission_pct=commission_pct),
         venue_config=SimpleNamespace(venue="ctrader", trader_login="123",

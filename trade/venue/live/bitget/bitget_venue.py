@@ -21,6 +21,7 @@ from urllib.parse import urlencode
 import requests
 import websocket
 
+from trade.venue.live.account_identity import execution_account_id
 from trade.core.dashboard_base import (
     AccountBalance,
     AccountDashboard,
@@ -32,7 +33,7 @@ from trade.core.dashboard_base import (
 )
 from trade.core.execution import ExecutionEvent, ExecutionFill, ExecutionOrder
 from trade.core.protocol import ActionType, OrderType, PositionDir, PositionView
-from trade.core.venue_base import VenueBase
+from trade.venue.live.crypto_exchange_venue import CryptoExchangeVenue, SubmissionRejected
 
 
 class BitgetAPIError(RuntimeError):
@@ -46,7 +47,7 @@ class BitgetAPIError(RuntimeError):
         )
 
 
-class BitgetVenue(VenueBase, AccountDashboard):
+class BitgetVenue(CryptoExchangeVenue, AccountDashboard):
     """One logical position per symbol, with strategy-owned exchange protection."""
 
     BASE_URL = "https://api.bitget.com"
@@ -310,7 +311,7 @@ class BitgetVenue(VenueBase, AccountDashboard):
         self.margin_mode = account["marginMode"]
 
     def get_execution_account_id(self) -> str:
-        return hashlib.sha256(self.api_key.encode()).hexdigest()[:16]
+        return execution_account_id("bitget", self.api_key)
 
     def _client_order_prefix(self, action: str) -> str:
         owner = hashlib.sha256(f"{self.magic}:{self.symbol}".encode()).hexdigest()[:12]
@@ -1370,6 +1371,8 @@ class BitgetVenue(VenueBase, AccountDashboard):
             self._sync_protective_orders()
         else:
             channel = payload.get("arg", {}).get("channel")
+            if channel in ("orders", "orders-algo"):
+                self.notify_account_change()
             for order in payload.get("data", []):
                 if (
                     str(order.get("instId") or order.get("symbol") or "").upper()
@@ -1433,3 +1436,61 @@ class BitgetVenue(VenueBase, AccountDashboard):
             sessions, self._idle_sessions = self._idle_sessions, []
         for session in sessions:
             session.close()
+
+    def managed_orders(self):
+        rows = self._pending_orders()
+        for kind in ("profit_loss", "normal_plan", "track_plan"):
+            rows.extend(self._pending_plans(kind))
+        return {row.get("clientOid") or "": str(row["orderId"]) for row in rows}
+
+    def managed_submit(self, role, direction, quantity, client_id, trigger):
+        try:
+            return self._managed_submit(role, direction, quantity, client_id, trigger)
+        except BitgetAPIError as exc:
+            if exc.http_status >= 500 or exc.code in ("40010", "40725", "40786"):
+                raise
+            raise SubmissionRejected(str(exc)) from exc
+
+    def _managed_submit(self, role, direction, quantity, client_id, trigger):
+        self._require_writable()
+        if role == "open":
+            self._load_account_mode()
+            self.require_hedge_mode()
+        if quantity <= 0 or quantity > self.maximum_market_quantity:
+            raise ValueError("Bitget quantity outside contract limits")
+        params = self._symbol_params(marginCoin=self.MARGIN_COIN, size=format(quantity, "f"), clientOid=client_id)
+        if trigger is not None:
+            params.update(
+                planType="loss_plan" if role == "sl" else "profit_plan",
+                triggerPrice=self._trigger_price(float(trigger)),
+                triggerType="mark_price",
+                executePrice="0",
+                holdSide=direction,
+            )
+            result = self._request("POST", "/api/v2/mix/order/place-tpsl-order", params, signed=True)
+        else:
+            if role == "open" and quantity * Decimal(str(self._latest_price())) < self.minimum_notional:
+                raise ValueError("Bitget order notional is below the contract minimum")
+            params.update(
+                marginMode=self.margin_mode,
+                side="buy" if direction == "long" else "sell",
+                orderType="market",
+                tradeSide=role,
+            )
+            result = self._place_order(params, wait=True)
+        return str(result["orderId"]), result
+
+    def managed_cancel(self, client_id, order_id):
+        self._require_writable()
+        plan_type = "loss_plan" if self._order_action(client_id) == "sl" else "profit_plan"
+        params = self._symbol_params(
+            marginCoin=self.MARGIN_COIN,
+            planType=plan_type,
+            orderIdList=[{"orderId": order_id, "clientOid": client_id}],
+        )
+        result = self._request("POST", "/api/v2/mix/order/cancel-plan-order", params, signed=True)
+        if result.get("failureList") or not result.get("successList"):
+            raise RuntimeError(f"Bitget failed to cancel protection {order_id}")
+
+    def managed_client_id(self, role, execution_id):
+        return self._new_client_order_id(role, execution_id)

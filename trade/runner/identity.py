@@ -1,23 +1,27 @@
-"""Stable execution-instance identities, independent of display names."""
+"""Explicit strategy identities shared by live and offline readers."""
 
-from urllib.parse import quote
+import re
 
 
-def instance_key(venue, account_id, symbol, interval, model_hash):
-    values = (str(venue).strip().lower(), str(account_id).strip(),
-              str(symbol).strip().upper(), str(interval).strip(), str(model_hash).strip())
-    if any(not value for value in values):
-        raise ValueError("Instance identity requires venue, account, symbol, interval and hash")
-    return "|".join(quote(value, safe="") for value in values)
+def validate_strategy_ids(entries):
+    """Reject ambiguous IDs before opening models, journals or exchange connections."""
+    seen = set()
+    for entry in entries:
+        key = entry.get("strategy_id")
+        if not isinstance(key, str) or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", key):
+            raise ValueError("Each strategy requires a valid strategy_id")
+        if key in seen:
+            raise ValueError(f"Duplicate strategy_id: {key}")
+        seen.add(key)
 
 
 def display_name(symbol, interval, venue, model_hash):
     return f"{str(symbol).upper()}-{interval}-{str(venue).lower()}-{model_hash}"
 
 
-def spec_for_trace(specs, trace_instance_id):
+def spec_for_trace(specs, trace_strategy_id):
     """Match a stable captured identity without any venue discovery."""
-    exact = [spec for spec in specs if spec.instance_id == trace_instance_id]
+    exact = [spec for spec in specs if spec.strategy_id == trace_strategy_id]
     if len(exact) != 1:
-        raise ValueError(f"No unique configured instance matches trace: {trace_instance_id}")
+        raise ValueError(f"No unique configured strategy matches trace: {trace_strategy_id}")
     return exact[0]

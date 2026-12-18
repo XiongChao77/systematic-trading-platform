@@ -8,8 +8,8 @@ import sqlite3
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
-from trade.recording.report_bitget import (
-    TRADING_BILLS, bill_amount, bill_checkpoints, complete_bill_dates, day_stamp, report, risk_metrics,
+from trade.recording.history_report import (
+    TRADING_BILLS, bill_amount, check_coverage, strategy_coverage, complete_bill_dates, day_stamp, report, risk_metrics,
 )
 
 
@@ -21,7 +21,7 @@ ZERO = Decimal(0)
 
 def latest_portfolio_report(root):
     return max(
-        root.glob(f"*/bitget_performance/{DETAILS_REPORT_NAME}"),
+        root.glob(f"*/{DETAILS_REPORT_NAME}"),
         key=lambda path: path.stat().st_mtime_ns,
         default=None,
     )
@@ -66,47 +66,64 @@ def _settled_performance(rows, cutoff):
     }
 
 
-def _calculate(db, accounts, start, right, today, is_idle):
+def _calculate(db, strategy_ids, start, right, today, is_idle):
     end = _day(right - 1)
     left = day_stamp(start, UTC)
-    rows, _ = report(db, accounts, UTC, start, end, through_ms=right)
+    rows, _ = report(db, strategy_ids, UTC, start, end, through_ms=right)
     if not is_idle():
         raise InterruptedError
     nav = {day: value for day, _, value, _, _ in rows}
     net_pnl = defaultdict(Decimal)
     fees = pre_fee_pnl = turnover = ZERO
     closes = {}
-    for account in accounts:
+    for strategy_id in strategy_ids:
         if not is_idle():
             raise InterruptedError
-        for ms, payload in db.execute(
-            """SELECT created_ms, payload FROM archive
-               WHERE account_id=? AND stream='bills' AND created_ms>=? AND created_ms<?""",
-            (account, left, right),
-        ):
-            bill = json.loads(payload)
-            if bill["coin"] != "USDT" or bill["businessType"] not in TRADING_BILLS:
-                continue
-            net_pnl[_day(ms)] += bill_amount(bill)
-            if bill["businessType"] != "contract_settle_fee":
-                fees -= Decimal(bill.get("fee") or "0")
-                pre_fee_pnl += Decimal(bill.get("amount") or "0")
-        for ms, order_id, payload, direction in db.execute(
-            """SELECT f.created_ms, f.order_id, f.payload, json_extract(o.payload, '$.posSide')
+        logical = db.execute("SELECT 1 FROM logical_accounts WHERE strategy_id=?", (strategy_id,)).fetchone()
+        if logical:
+            for ms, profit, fee, funding in db.execute(
+                """SELECT created_ms,profit,fee,funding FROM strategy_ledger
+                   WHERE strategy_id=? AND created_ms>=? AND created_ms<?""", (strategy_id,left,right)
+            ):
+                net_pnl[_day(ms)] += Decimal(profit) + Decimal(fee) + Decimal(funding)
+                fees -= Decimal(fee)
+                pre_fee_pnl += Decimal(profit)
+        else:
+            for ms, payload in db.execute(
+                """SELECT created_ms, payload FROM archive
+                   WHERE strategy_id=? AND stream='bills' AND created_ms>=? AND created_ms<?""",
+                (strategy_id, left, right),
+            ):
+                bill = json.loads(payload)
+                if bill["asset"] != "USDT" or bill["kind"] not in TRADING_BILLS:
+                    continue
+                net_pnl[_day(ms)] += bill_amount(bill)
+                if bill["kind"] != "funding":
+                    fees -= Decimal(bill.get("fee") or "0")
+                    pre_fee_pnl += Decimal(bill.get("amount") or "0")
+        for ms, venue, account, symbol, order_id, payload, direction, logical_profit in db.execute(
+            """SELECT f.created_ms, f.venue, f.account_id, f.symbol, f.order_id, f.payload, json_extract(o.payload, '$.position_side'), l.profit
                FROM archive f LEFT JOIN archive o
-                 ON o.account_id=f.account_id AND o.stream='orders' AND o.record_id=f.order_id
-               WHERE f.account_id=? AND f.stream='fills' AND f.created_ms>=? AND f.created_ms<?""",
-            (account, left, right),
+                 ON o.venue=f.venue AND o.account_id=f.account_id AND o.stream='orders' AND o.order_id=f.order_id AND o.symbol=f.symbol
+               LEFT JOIN strategy_ledger l ON l.strategy_id=f.strategy_id AND l.stream='fills' AND l.record_id=f.record_id
+               WHERE f.strategy_id=? AND f.stream='fills' AND f.created_ms>=? AND f.created_ms<?""",
+            (strategy_id, left, right),
         ):
             fill = json.loads(payload)
-            turnover += Decimal(fill["quoteVolume"])
-            if fill["tradeSide"] != "close":
+            turnover += Decimal(fill["quote_volume"])
+            if fill["effect"] != "close":
                 continue
             if not order_id:
-                raise ValueError("Bitget closing fill is missing its order ID")
-            key = (account, order_id)
+                raise ValueError("Closing fill is missing its order ID")
+            if logical:
+                fill["realized_pnl"] = logical_profit
+            if fill["realized_pnl"] is None:
+                raise ValueError("Closing fill has no matching realized PnL")
+            if direction not in {"long", "short"}:
+                direction = "long" if fill["side"] == "sell" else "short"
+            key = (strategy_id, venue, account, symbol, order_id)
             previous_ms, profit, _ = closes.get(key, (ms, ZERO, direction))
-            closes[key] = (max(previous_ms, ms), profit + Decimal(fill["profit"]), direction)
+            closes[key] = (max(previous_ms, ms), profit + Decimal(fill["realized_pnl"]), direction)
 
     def return_since(first, last):
         if last < first:
@@ -147,7 +164,7 @@ def _calculate(db, accounts, start, right, today, is_idle):
     series, metrics = _settled_performance(rows, min(today, _day(right)))
     return {
         "metrics": metrics,
-        "account_ids": sorted(accounts),
+        "strategy_ids": sorted(strategy_ids),
         "coverage_start": start.isoformat(),
         "period_date": today.isoformat(),
         "as_of": datetime.fromtimestamp(right / 1000, UTC).isoformat(),
@@ -180,7 +197,7 @@ def _calculate(db, accounts, start, right, today, is_idle):
     }
 
 
-def publish_portfolio_details(directory, accounts, strategy_start, runner_id, is_idle):
+def publish_portfolio_details(directory, strategy_ids, strategy_start, runner_id, is_idle):
     database = directory / "history.sqlite3"
     if not database.is_file():
         return True
@@ -190,31 +207,22 @@ def publish_portfolio_details(directory, accounts, strategy_start, runner_id, is
     try:
         db.set_progress_handler(lambda: int(not is_idle()), 2_000)
         db.execute("BEGIN")
-        bills = bill_checkpoints(db, accounts)
-        fills = {
-            account: (first, last)
-            for account, first, last in db.execute(
-                "SELECT account_id, covered_from_ms, through_ms FROM checkpoints WHERE stream='fills'",
-            )
-            if account in accounts
-        }
-        if fills.keys() != bills.keys():
-            return True
+        bills = strategy_coverage(db, strategy_ids, "bills")
+        fills = strategy_coverage(db, strategy_ids, "fills")
         first_bill, _ = complete_bill_dates(bills, UTC)
         first_fill, _ = complete_bill_dates(fills, UTC)
         start = max(strategy_start, first_bill, first_fill)
         right = min(end for _, end in (*bills.values(), *fills.values()))
+        for key in strategy_ids:
+            ledger = db.execute("SELECT through_ms FROM logical_accounts WHERE strategy_id=?", (key,)).fetchone()
+            if ledger:
+                right = min(right, ledger[0] + 1)
         today = datetime.now(UTC).date()
         if day_stamp(start, UTC) >= right:
             return True
-        for account in accounts:
-            if db.execute(
-                """SELECT 1 FROM coverage_gaps WHERE account_id=? AND stream='fills'
-                   AND from_ms<? AND until_ms>? LIMIT 1""",
-                (account, right, day_stamp(start, UTC)),
-            ).fetchone():
-                raise ValueError("Bitget fill coverage has gaps")
-        payload = _calculate(db, accounts, start, right, today, is_idle)
+        for strategy_id in strategy_ids:
+            check_coverage(db, strategy_id, "fills", day_stamp(start, UTC), right)
+        payload = _calculate(db, strategy_ids, start, right, today, is_idle)
         payload.update(runner_id=runner_id, strategy_start=str(strategy_start), updated_at=datetime.now(UTC).isoformat())
         if not is_idle():
             return False

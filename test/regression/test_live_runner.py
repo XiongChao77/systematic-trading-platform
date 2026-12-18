@@ -3,10 +3,6 @@
 import logging
 
 
-
-
-
-
 import threading
 
 
@@ -58,12 +54,12 @@ class RecordingStrategy(StrategyBase):
 
 @pytest.fixture
 def candle_runner(monkeypatch):
-    def pipeline(instance_id):
+    def pipeline(strategy_id):
         return SimpleNamespace(
             enable=True,
             spec=SimpleNamespace(
-                instance_id=instance_id,
-                hash_id=instance_id,
+                strategy_id=strategy_id,
+                hash_id=strategy_id,
                 account_id="shared-account",
                 venue_config=SimpleNamespace(venue="mock"),
                 base_define=SimpleNamespace(symbol="DOGEUSDT"),
@@ -110,7 +106,6 @@ def candle_runner(monkeypatch):
     yield runner, group, first, second
     runner._account_execution.close()
     runner._failure_notifications.close()
-
 
 
 def test_closed_candle_reaches_filled_exchange_order(candle_runner, venue_factory):
@@ -187,7 +182,201 @@ def test_closed_candle_order_failure_notifies_telegram_without_tracing(candle_ru
     first.notifier.send.assert_called_once()
     message = first.notifier.send.call_args.args[0]
     assert "event=order_execution_failed" in message
-    assert "instance_id=first" in message
+    assert "strategy_id=first" in message
     if failure in {"rejected", "partial", "async"}:
         assert "NOT_ENOUGH_MONEY" in message
         assert "order_id=failed-child" in message
+
+
+def test_shared_crypto_startup_to_orders_and_restart(tmp_path, monkeypatch):
+    """Three strategies trade the same contract and restore their independent books."""
+    from decimal import Decimal
+    from trade.account.manager import CryptoAccountManager, now_ms
+    from trade.venue.live.account_identity import resolve_crypto_account_id
+    from trade.venue.live.binance.binance_venue import BinanceVenue
+    from trade.account.venue import LogicalVenue
+    from trade.recording.archive import Source
+    from trade.recording.history_records import equity, fill, position, positions
+
+    from trade.account import bnb
+    from trade.venue.live.binance.history import normalize
+
+    def minute_close(url, params, timeout):
+        minute = params["startTime"]
+        assert minute == fills[0].created_ms // 60_000 * 60_000 - 60_000
+        return SimpleNamespace(raise_for_status=lambda: None,
+                               json=lambda: [[minute, 0, 0, 0, "500", 0, minute + 59_999]])
+
+    monkeypatch.setattr(bnb.requests, "get", minute_close)
+    history_reads = []
+    fills = []
+    active = set()
+    wallets = ["10000"]
+    held = []
+    symbol = "BTCUSDT"
+    (tmp_path / "hmac_api_key").write_text("simulated-key\n", encoding="utf-8")
+
+    leverage = [5]
+    requests = []
+
+    class Exchange:
+        _user_stream_enabled = True
+        user_stream_connected = True
+        managed = True
+        _handle_user_stream_event = BinanceVenue._handle_user_stream_event
+
+        def _record_user_stream_execution(self, payload, order):
+            pass
+
+        ensure_leverage = BinanceVenue.ensure_leverage
+        _current_leverage = BinanceVenue._current_leverage
+
+        def _request(self, method, path, params, *, signed):
+            assert signed and params["symbol"] == symbol
+            requests.append(method)
+            if method == "GET":
+                assert path == "/fapi/v1/symbolConfig"
+                return [{"symbol": symbol, "leverage": str(leverage[0])}]
+            assert method == "POST" and path == "/fapi/v1/leverage"
+            leverage[0] = params["leverage"]
+            return params
+
+        def __init__(self, name):
+            self.symbol = symbol
+            self.logger = logging.getLogger(name)
+            self.name = name
+
+        def require_hedge_mode(self):
+            pass
+
+        def managed_orders(self):
+            return {cid: cid for cid in active}
+
+        def managed_client_id(self, role, execution_id):
+            return f"{self.name}-{role}-{execution_id}"
+
+        def managed_submit(self, role, side, quantity, cid, trigger):
+            if trigger:
+                active.add(cid)
+                return cid, {}
+            price = {"a": 60000, "b": 62000, "c": 63000}[self.name] if role == "open" else 63000
+            order_id = str(len(fills) + 1)
+            asset, charge = ("BNB", "0.001") if self.name == "a" and role == "open" else ("USDT", "0")
+            fills.append(
+                fill(
+                    order_id,
+                    now_ms(),
+                    symbol,
+                    order_id,
+                    "buy" if (role == "open") == (side == "long") else "sell",
+                    role,
+                    price,
+                    quantity,
+                    quantity * price,
+                    0,
+                    [{"asset": asset, "amount": str(-Decimal(charge))}],
+                    "taker",
+                )
+            )
+            record = fills[-1]
+            event = {
+                "e": "ORDER_TRADE_UPDATE",
+                "T": record.created_ms,
+                "o": {
+                    "s": symbol, "i": order_id, "c": cid, "t": order_id, "T": record.created_ms,
+                    "x": "TRADE", "X": "FILLED", "ps": side.upper(), "S": record.payload["side"].upper(),
+                    "L": str(price), "l": str(quantity), "z": str(quantity), "m": False,
+                    "rp": "150" if role == "close" else "0", "n": charge, "N": asset,
+                },
+            }
+            pipelines[0].venue._handle_user_stream_event(event)
+            return order_id, {"orderId": order_id}
+
+        def managed_cancel(self, cid, oid):
+            assert cid.startswith(self.name + "-")
+            active.remove(cid)
+
+        def records(self, stream, start, end):
+            history_reads.append(stream)
+            return [r for r in fills if r.stream == stream and start <= r.created_ms <= end]
+
+        def snapshot(self, stream):
+            if stream == "positions":
+                return positions(now_ms(), held)
+            return equity(now_ms(), wallets[0], 0, wallets[0])
+
+    def make_pipeline(name):
+        spec = SimpleNamespace(
+            strategy_id=name,
+            broker_config=SimpleNamespace(initial_equity=3000, leverage=10.0),
+            venue_config=SimpleNamespace(venue="binance", path=tmp_path),
+            capital_transfers=(),
+            account_id=resolve_crypto_account_id("binance", tmp_path),
+        )
+        return SimpleNamespace(spec=spec, venue=Exchange(name))
+
+    pipelines = [make_pipeline(name) for name in "abc"]
+    assert {p.spec.account_id for p in pipelines} == {
+        BinanceVenue.get_execution_account_id(SimpleNamespace(api_key="simulated-key"))
+    }
+    monkeypatch.setattr(Source, "client", lambda self, session: pipelines[0].venue)
+    manager = CryptoAccountManager(tmp_path, pipelines)
+    manager.initialize()
+    pipelines[1].spec.broker_config.leverage = 7
+    with pytest.raises(ValueError, match="Conflicting leverage"):
+        live_runner.LiveRunner._sync_startup_leverage([manager])
+    assert not requests
+    pipelines[1].spec.broker_config.leverage = 10
+    live_runner.LiveRunner._sync_startup_leverage([manager])
+    assert requests == ["GET", "POST", "GET"] and leverage == [10]
+    a, b, c = [LogicalVenue(manager, sid) for sid in "abc"]
+
+    def row(side, size, cost):
+        return position(symbol, side, size, cost, 63000, 0, 10, None)
+
+    history_reads.clear()
+    held.append(row("long", "0.1", 60000))
+    a.submit_order(0.1, True, 0.02, 0.05, execution_id="first")
+    assert a.account.pending_fees and a.account.quantity == Decimal("0.1")
+    manager.bnb.settle()
+    assert a.account.balance == Decimal("2999.5") and manager.unallocated == Decimal("1000.5")
+    assert manager.events.wallet == Decimal("10000")
+    held[0] = row("long", "0.4", 61500)
+    b.submit_order(0.3, True, 0.02, 0.05, execution_id="second")
+    held.append(row("short", "0.2", 63000))
+    c.submit_order(0.2, False, 0.02, 0.05, execution_id="third")
+    assert len(active) == 6
+    assert c.get_current_state().dir == live_runner.PositionDir.NEGATIVE
+    held[0] = row("long", "0.3", 61500)
+    wallets[0] = "10150"
+    a.close_position(execution_id="exit")
+    assert not history_reads
+    manager.events.check()
+    assert not history_reads
+    assert len(active) == 4
+    assert a.account.balance == Decimal("3299.5")
+    assert b.account.cost == Decimal(62000)
+    assert b.account.equity == Decimal(3300)
+    assert manager.unallocated == Decimal("1000.5")
+    manager.close()
+
+    wallets[0] = "10100"
+    for asset, kind, amount in (("USDT", "COIN_SWAP_WITHDRAW", "-50"), ("BNB", "COIN_SWAP_DEPOSIT", "0.1")):
+        fills.append(normalize("bills", {
+            "time": now_ms(), "incomeType": kind, "asset": asset, "tranId": "123", "income": amount,
+        }))
+    pipelines[0].spec.broker_config.initial_equity = 10000
+    pipelines[0].spec.capital_transfers = ({"reference": "release", "amount": -110},)
+    pipelines[1].spec.enable = False
+    manager = CryptoAccountManager(tmp_path, pipelines)
+    manager.initialize()
+    live_runner.LiveRunner._sync_startup_leverage([manager])
+    assert requests == ["GET", "POST", "GET", "GET"]
+    manager.refresh()
+    manager.bnb.settle()
+    assert manager.accounts["a"].initial == 3000
+    assert manager.accounts["a"].balance == Decimal("3189.5")
+    assert abs(manager.accounts["a"].equity / manager.accounts["a"].units - Decimal("3299.5") / 3000) < Decimal("1e-24")
+    assert manager.accounts["b"].quantity == Decimal("0.3")
+    assert manager.unallocated == Decimal("1060.5")
+    manager.close()

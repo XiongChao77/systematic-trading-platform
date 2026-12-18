@@ -8,7 +8,7 @@
 .live-strategy-row { cursor: pointer; outline: none; transition: background 120ms ease; }
 .live-strategy-row:hover, .live-strategy-row:focus { background: #f7f9fe; }
 .live-strategy-row.unavailable td { color: #a0a8b8; }
-.instance-id-cell { color: var(--brand) !important; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-weight: 750; }
+.strategy-id-cell { color: var(--brand) !important; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-weight: 750; }
 .value-unavailable { color: #a0a8b8 !important; }
 .live-request-failed { opacity: 0.46; filter: grayscale(0.65); }
 .live-detail-header { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: start; gap: 13px; margin-bottom: 18px; }
@@ -277,4 +277,21 @@
 
 .live-strategy-curve .live-portfolio-chart {
   height: clamp(185px, 30vh, 285px);
+}
+
+.live-strategy-table .live-group-heading th {
+  padding: 9px 16px;
+  background: #edf3fa;
+  color: #254b70;
+  font-size: 12px;
+  letter-spacing: normal;
+  text-transform: none;
+}
+.live-group-heading span {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 1px 7px;
+  border-radius: 10px;
+  background: #fff;
+  font-size: 11px;
 }

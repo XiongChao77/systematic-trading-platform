@@ -21,11 +21,11 @@ class LiveSnapshotConflict(ValueError):
 
 @dataclass
 class RunnerState:
-    instance_id: str
+    runner_instance_id: str
     started_at: datetime
     last_sequence: int
     last_received_at: datetime
-    instance_ids: set[str] = field(default_factory=set)
+    strategy_ids: set[str] = field(default_factory=set)
 
 
 @dataclass
@@ -57,23 +57,23 @@ class LiveSnapshotStore:
         received_at = self._now()
         with self._lock:
             runner = self._runners.get(payload.runner_id)
-            if runner is not None and runner.instance_id != payload.runner_instance_id:
+            if runner is not None and runner.runner_instance_id != payload.runner_instance_id:
                 if payload.runner_started_at <= runner.started_at:
                     raise LiveSnapshotConflict(
                         f"Runner {payload.runner_id!r} is already owned by a newer instance"
                     )
-                self._remove_runner_strategies(payload.runner_id, runner.instance_id)
+                self._remove_runner_strategies(payload.runner_id, runner.runner_instance_id)
                 runner = None
 
             if runner is not None and payload.sequence <= runner.last_sequence:
                 return {"accepted": False, "reason": "stale_sequence"}
 
-            incoming = {item.instance_id: item for item in payload.strategies}
+            incoming = {item.strategy_id: item for item in payload.strategies}
             if len(incoming) != len(payload.strategies):
                 raise LiveSnapshotConflict("Runner snapshot contains duplicate strategy IDs")
 
-            for instance_id, snapshot in incoming.items():
-                current = self._strategies.get(instance_id)
+            for strategy_id, snapshot in incoming.items():
+                current = self._strategies.get(strategy_id)
                 if current is None or current.runner_id == payload.runner_id:
                     continue
                 owner = self._runners.get(current.runner_id)
@@ -82,53 +82,53 @@ class LiveSnapshotStore:
                     received_at,
                 )
                 if owner_available and current.snapshot.status != "stopped":
-                    self._conflicts[instance_id] = {
+                    self._conflicts[strategy_id] = {
                         current.runner_id,
                         payload.runner_id,
                     }
                     raise LiveSnapshotConflict(
-                        f"Strategy {instance_id!r} is already reported by "
+                        f"Strategy {strategy_id!r} is already reported by "
                         f"runner {current.runner_id!r}"
                     )
 
-            previous_ids = runner.instance_ids if runner is not None else set()
+            previous_ids = runner.strategy_ids if runner is not None else set()
             removed_ids = previous_ids - set(incoming)
-            for instance_id in removed_ids:
-                current = self._strategies.get(instance_id)
+            for strategy_id in removed_ids:
+                current = self._strategies.get(strategy_id)
                 if current is not None and current.runner_id == payload.runner_id:
-                    self._strategies.pop(instance_id, None)
-                    self._conflicts.pop(instance_id, None)
+                    self._strategies.pop(strategy_id, None)
+                    self._conflicts.pop(strategy_id, None)
 
-            for instance_id, snapshot in incoming.items():
-                previous = self._strategies.get(instance_id)
+            for strategy_id, snapshot in incoming.items():
+                previous = self._strategies.get(strategy_id)
                 if previous is not None and previous.runner_id != payload.runner_id:
                     previous_runner = self._runners.get(previous.runner_id)
                     if previous_runner is not None:
-                        previous_runner.instance_ids.discard(instance_id)
-                self._strategies[instance_id] = StrategyState(
+                        previous_runner.strategy_ids.discard(strategy_id)
+                self._strategies[strategy_id] = StrategyState(
                     runner_id=payload.runner_id,
                     runner_instance_id=payload.runner_instance_id,
                     received_at=received_at,
                     snapshot=snapshot,
                 )
-                self._conflicts.pop(instance_id, None)
+                self._conflicts.pop(strategy_id, None)
 
             self._runners[payload.runner_id] = RunnerState(
-                instance_id=payload.runner_instance_id,
+                runner_instance_id=payload.runner_instance_id,
                 started_at=payload.runner_started_at,
                 last_sequence=payload.sequence,
                 last_received_at=received_at,
-                instance_ids=set(incoming),
+                strategy_ids=set(incoming),
             )
             return {"accepted": True, "strategy_count": len(incoming)}
 
-    def watch(self, viewer_id: str, instance_id: str | None = None, *, crypto_only: bool = False) -> None:
+    def watch(self, viewer_id: str, strategy_id: str | None = None, *, crypto_only: bool = False) -> None:
         """Renew a page lease; multiple tabs contribute independent demands."""
         with self._lock:
             now = self._now()
             previous = self._viewers.get(viewer_id)
-            changed = previous is None or previous[1:] != (instance_id, crypto_only) or (now - previous[0]).total_seconds() >= 10
-            self._viewers[viewer_id] = (now, instance_id, crypto_only)
+            changed = previous is None or previous[1:] != (strategy_id, crypto_only) or (now - previous[0]).total_seconds() >= 10
+            self._viewers[viewer_id] = (now, strategy_id, crypto_only)
             if changed:
                 self._demand_version += 1
                 self._demand_changed.notify_all()
@@ -150,20 +150,20 @@ class LiveSnapshotStore:
             overview = 0.0
             crypto_overview = 0.0
             details = {}
-            for viewer_id, (renewed, instance_id, crypto_only) in list(self._viewers.items()):
+            for viewer_id, (renewed, strategy_id, crypto_only) in list(self._viewers.items()):
                 remaining = 10.0 - (now - renewed).total_seconds()
                 if remaining <= 0:
                     self._viewers.pop(viewer_id, None)
                     continue
-                if instance_id is None:
+                if strategy_id is None:
                     if crypto_only:
                         crypto_overview = max(crypto_overview, remaining)
                     else:
                         overview = max(overview, remaining)
                 else:
-                    strategy = self._strategies.get(instance_id)
+                    strategy = self._strategies.get(strategy_id)
                     if strategy is not None and strategy.runner_id == runner_id:
-                        details[instance_id] = max(details.get(instance_id, 0.0), remaining)
+                        details[strategy_id] = max(details.get(strategy_id, 0.0), remaining)
             return {
                 "overview_seconds": overview,
                 "crypto_overview_seconds": crypto_overview,
@@ -188,7 +188,7 @@ class LiveSnapshotStore:
             if runner is None
             else max(0.0, (now - runner.last_received_at).total_seconds())
         )
-        conflict_runners = self._conflicts.get(state.snapshot.instance_id)
+        conflict_runners = self._conflicts.get(state.snapshot.strategy_id)
         dashboard_age = state.snapshot.dashboard_age_seconds
         if dashboard_age is not None:
             dashboard_age += max(0.0, (now - state.received_at).total_seconds())
@@ -246,7 +246,7 @@ class LiveSnapshotStore:
             return {
                 "items": [
                     {
-                        "instance_id": item["instance_id"],
+                        "strategy_id": item["strategy_id"],
                         "display_name": item["display_name"],
                         "account_id": item["account_id"],
                         "trader_login": item["trader_login"],
@@ -304,7 +304,7 @@ class LiveSnapshotStore:
             accounts = {}
             unrealized = []
             for item in strategies:
-                key = (item["venue"].casefold(), item["trader_login"] or item["account_id"])
+                key = item["strategy_id"] if name == "crypto" else item["trader_login"]
                 accounts.setdefault(key, []).append(item)
                 if item["status"] != "stopped":
                     pnl = LiveSnapshotStore._unrealized_pnl(item)
@@ -315,7 +315,7 @@ class LiveSnapshotStore:
             balances = []
             initial_values = []
             for snapshots in accounts.values():
-                # A shared account must have a consistent initial-balance baseline.
+                # Crypto balances are strategy allocations. cTrader reports account totals.
                 baselines = {item["initial_balance"] for item in snapshots if item["initial_balance"] is not None}
                 if len(baselines) == 1:
                     initial_values.append(next(iter(baselines)))
@@ -332,7 +332,7 @@ class LiveSnapshotStore:
                     balances.append(balance)
                 if len(baselines) != 1:
                     continue
-                pnl = newest["account"]["equity"] - next(iter(baselines))
+                pnl = newest["account"]["equity"] - next(iter(baselines)) - newest["net_transfers"]
                 if math.isfinite(pnl):
                     totals.append(pnl)
             result[name] = {
@@ -364,10 +364,10 @@ class LiveSnapshotStore:
         position = item["position"]
         return 0.0 if position is None else position["unrealized_pnl"]
 
-    def strategy(self, instance_id: str) -> dict[str, Any] | None:
+    def strategy(self, strategy_id: str) -> dict[str, Any] | None:
         now = self._now()
         with self._lock:
-            state = self._strategies.get(instance_id)
+            state = self._strategies.get(strategy_id)
             return None if state is None else self._public_strategy(state, now)
 
 

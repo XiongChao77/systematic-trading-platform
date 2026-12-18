@@ -6,10 +6,11 @@ import { mountOverview } from "./live-overview.js";
 import { mountStrategyCurve } from "./strategy-curve.js";
 
 const REFRESH_INTERVAL_MS = 1_000;
+const STRATEGY_GROUPS = [["crypto", "Crypto exchanges"], ["ctrader", "cTrader"]];
 
 export async function mountLivePage(container, context) {
-  const instanceId = context.params.get("instance_id");
-  if (instanceId) return mountDetail(container, context, instanceId);
+  const strategyId = context.params.get("strategy_id");
+  if (strategyId) return mountDetail(container, context, strategyId);
   if (context.params.get("view") === "strategies") return mountList(container, context);
   return mountOverview(container, context);
 }
@@ -60,7 +61,7 @@ function mountList(container, context) {
                 <th>Status</th>
               </tr>
             </thead>
-            <tbody></tbody>
+            ${STRATEGY_GROUPS.map(([key]) => `<tbody data-group="${key}"></tbody>`).join("")}
           </table>
         </div>
       </section>
@@ -72,7 +73,7 @@ function mountList(container, context) {
 
   const state = container.querySelector('[data-role="state"]');
   const tableWrap = container.querySelector('[data-role="table-wrap"]');
-  const tableBody = container.querySelector("tbody");
+  const table = tableWrap.querySelector("table");
   const status = container.querySelector('[data-role="status"]');
   const summary = container.querySelector('[data-role="pnl-summary"]');
   renderPnlSummary(summary, null);
@@ -99,45 +100,53 @@ function mountList(container, context) {
     state.classList.add("hidden");
     tableWrap.classList.remove("hidden");
     tableWrap.classList.remove("live-request-failed");
-    tableBody.innerHTML = items.map((item) => {
-      const available = item.available === true;
-      const balanceAvailable = available
-        && item.balance !== null
-        && item.balance !== undefined
-        && Number.isFinite(Number(item.balance));
-      const pnlAvailable = available
-        && item.unrealized_pnl !== null
-        && item.unrealized_pnl !== undefined
-        && Number.isFinite(Number(item.unrealized_pnl));
-      const pnl = pnlAvailable ? formatMoney(item.unrealized_pnl, true) : "—";
-      const margin = available ? formatPercent(item.margin_utilization) : "—";
-      const tone = pnlAvailable && Number(item.unrealized_pnl) > 0
-        ? "positive"
-        : pnlAvailable && Number(item.unrealized_pnl) < 0
-          ? "negative"
-          : "";
-      return `
-        <tr class="live-strategy-row${available ? "" : " unavailable"}" tabindex="0" data-instance-id="${escapeHtml(item.instance_id)}">
-          <td class="instance-id-cell">${escapeHtml(item.display_name)}</td>
-          <td>${escapeHtml(item.trader_login || item.account_id)}</td>
-          <td title="${escapeHtml(item.model_type)}">${escapeHtml(shortModelType(item.model_type))}</td>
-          <td>${formatMoney(item.initial_balance)}</td>
-          <td class="${balanceAvailable ? "" : "value-unavailable"}">${balanceAvailable ? formatMoney(item.balance) : "—"}</td>
-          <td class="${margin === "—" ? "value-unavailable" : ""}">${margin}</td>
-          <td class="${pnlAvailable ? tone : "value-unavailable"}">${pnl}</td>
-          <td title="${escapeHtml(connectionSummary(item.connection))}">${renderStatus(item.status, available)}</td>
-        </tr>
-      `;
-    }).join("");
+    for (const [key, label] of STRATEGY_GROUPS) {
+      const group = items.filter(item => (item.venue.toLowerCase() === "ctrader") === (key === "ctrader"));
+      table.querySelector(`tbody[data-group="${key}"]`).innerHTML = group.length ? `
+        <tr class="live-group-heading"><th scope="rowgroup" colspan="8">${label} <span>${group.length}</span></th></tr>
+        ${group.map(renderStrategyRow).join("")}
+      ` : "";
+    }
+  }
+
+  function renderStrategyRow(item) {
+    const available = item.available === true;
+    const balanceAvailable = available
+      && item.balance !== null
+      && item.balance !== undefined
+      && Number.isFinite(Number(item.balance));
+    const pnlAvailable = available
+      && item.unrealized_pnl !== null
+      && item.unrealized_pnl !== undefined
+      && Number.isFinite(Number(item.unrealized_pnl));
+    const pnl = pnlAvailable ? formatMoney(item.unrealized_pnl, true) : "—";
+    const margin = available ? formatPercent(item.margin_utilization) : "—";
+    const tone = pnlAvailable && Number(item.unrealized_pnl) > 0
+      ? "positive"
+      : pnlAvailable && Number(item.unrealized_pnl) < 0
+        ? "negative"
+        : "";
+    return `
+      <tr class="live-strategy-row${available ? "" : " unavailable"}" tabindex="0" data-strategy-id="${escapeHtml(item.strategy_id)}">
+        <td class="strategy-id-cell" title="${escapeHtml(item.display_name)}">${escapeHtml(item.strategy_id)}</td>
+        <td>${escapeHtml(item.trader_login || item.account_id)}</td>
+        <td title="${escapeHtml(item.model_type)}">${escapeHtml(shortModelType(item.model_type))}</td>
+        <td>${formatMoney(item.initial_balance)}</td>
+        <td class="${balanceAvailable ? "" : "value-unavailable"}">${balanceAvailable ? formatMoney(item.balance) : "—"}</td>
+        <td class="${margin === "—" ? "value-unavailable" : ""}">${margin}</td>
+        <td class="${pnlAvailable ? tone : "value-unavailable"}">${pnl}</td>
+        <td title="${escapeHtml(connectionSummary(item.connection))}">${renderStatus(item.status, available)}</td>
+      </tr>
+    `;
   }
 
   function openRow(row) {
-    const selected = row?.dataset.instanceId;
-    if (selected) context.navigate("live", { instance_id: selected });
+    const selected = row?.dataset.strategyId;
+    if (selected) context.navigate("live", { strategy_id: selected });
   }
 
-  tableBody.addEventListener("click", (event) => openRow(event.target.closest("tr")));
-  tableBody.addEventListener("keydown", (event) => {
+  table.addEventListener("click", (event) => openRow(event.target.closest("tr")));
+  table.addEventListener("keydown", (event) => {
     if (event.key === "Enter" || event.key === " ") {
       event.preventDefault();
       openRow(event.target.closest("tr"));
@@ -190,19 +199,19 @@ function renderPnlSummary(container, groups, emptyLabel = "Waiting for data") {
       <small class="${data?.included < data?.total ? "live-pnl-partial" : ""}">${escapeHtml(coverage)}${data?.included < data?.total ? " · Partial" : ""}</small>
     </div>`;
   };
-  container.innerHTML = [["crypto", "Crypto exchanges"], ["ctrader", "Ctrader Demo"]].map(([key, label]) => `
+  container.innerHTML = STRATEGY_GROUPS.map(([key, label]) => `
     <section class="live-pnl-group" aria-label="${label} profit and loss">
       <h2>${label}</h2>
       <dl>
-        ${metric("Initial Value", groups?.[key]?.initial_value, "Sum of recorded initial account balances. Each account is counted once; this baseline remains available when live data is unavailable.", "accounts", false)}
-        ${metric("Total Balance", groups?.[key]?.balance, "Sum of current account balances, excluding unrealized PnL. Each account is counted once; unavailable account data is excluded.", "accounts", false)}
+        ${metric("Initial Value", groups?.[key]?.initial_value, key === "crypto" ? "Sum of initial strategy allocations." : "Sum of initial balances by cTrader account.", key === "crypto" ? "strategies" : "accounts", false)}
+        ${metric("Total Balance", groups?.[key]?.balance, key === "crypto" ? "Sum of available strategy balances, excluding unallocated funds and unrealized PnL." : "Sum of available cTrader account balances.", key === "crypto" ? "strategies" : "accounts", false)}
         ${metric("Unrealized PnL", groups?.[key]?.unrealized_pnl, "Sum of available strategy position unrealized PnL. Unavailable data is excluded.", "strategies")}
       </dl>
     </section>
   `).join("");
 }
 
-function mountDetail(container, context, instanceId) {
+function mountDetail(container, context, strategyId) {
   const viewerId = globalThis.crypto?.randomUUID?.() || `${Date.now()}-${Math.random()}`;
   const release = () => { releaseLiveViewer(viewerId).catch(() => {}); };
   const onVisibilityChange = () => {
@@ -256,7 +265,7 @@ function mountDetail(container, context, instanceId) {
   container.querySelector('[data-action="back"]').addEventListener("click", () => {
     context.navigate("live", { view: "strategies" });
   });
-  const disposeCurve = mountStrategyCurve(container.querySelector('[data-role="strategy-curve"]'), instanceId);
+  const disposeCurve = mountStrategyCurve(container.querySelector('[data-role="strategy-curve"]'), strategyId);
   const cards = container.querySelector('[data-role="cards"]');
   const state = container.querySelector('[data-role="state"]');
   const status = container.querySelector('[data-role="status"]');
@@ -278,6 +287,7 @@ function mountDetail(container, context, instanceId) {
     status.className = `status-pill ${statusPillTone(payload.status, payload.available)}`;
 
     renderCard(container, "strategy", true, [
+      ["Strategy ID", payload.strategy_id],
       ["Strategy", payload.display_name],
       ["Symbol", payload.symbol],
       ["Interval", payload.interval],
@@ -297,6 +307,11 @@ function mountDetail(container, context, instanceId) {
     renderCard(container, "account", accountAvailable, [
       ["Updated", formatDateTime(payload.account_updated_at)],
       [payload.trader_login ? "Trader Login" : "Account", payload.trader_login || payload.account_id, "", "", true],
+      ...(Number.isFinite(payload.real_equity) ? [
+        ["Exchange equity", formatMoney(payload.real_equity)],
+        ["Unallocated cash", formatMoney(payload.unallocated)],
+        ["Strategy transfers", formatMoney(payload.net_transfers)],
+      ] : []),
       ["Init Balance", formatMoney(payload.initial_balance), "", "", true],
       ["Start time", formatDateTime(payload.start_time), "", "", true],
       ["Balance", formatMoney(payload.account?.balance)],
@@ -366,7 +381,7 @@ function mountDetail(container, context, instanceId) {
     if (disposed || activeController || document.hidden) return;
     activeController = new AbortController();
     try {
-      render(await loadLiveStrategy(instanceId, { viewerId, signal: activeController.signal }));
+      render(await loadLiveStrategy(strategyId, { viewerId, signal: activeController.signal }));
     } catch (error) {
       if (disposed || error.name === "AbortError") return;
       status.textContent = "Unavailable";

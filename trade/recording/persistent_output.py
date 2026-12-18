@@ -9,7 +9,7 @@ import os
 import re
 from pathlib import Path
 
-from trade.recording.execution_trace import LiveExecutionTraceRecorder, SCHEMA_VERSION
+from trade.recording.execution_trace import LiveExecutionTraceRecorder
 from trade.recording.persistent_csv import AppendCsv
 from trade.recording.prediction_trace import FeedPredictionTraceWriter
 
@@ -58,23 +58,7 @@ def _sources(root):
             for pattern in ("execution_traces/*.csv", "prediction_traces/*.csv", "logs/**/*.log", "logs/**/*.log.[0-9]*"):
                 for path in sorted(session.glob(pattern)):
                     if path.is_file() and (path.suffix == ".csv" or re.search(r"\.log(?:\.\d+)?$", path.name)):
-                        sources[str(path.relative_to(root))] = (path, {})
-    # The previous identity migration preserved open file descriptors here.
-    # Import their final tails too, even when the old process has not restarted.
-    backups = root.parent / "migration_backups"
-    for backup in sorted(backups.glob("*")):
-        mapping_path = backup / "identity_map.json"
-        if not mapping_path.exists():
-            continue
-        mapping = json.loads(mapping_path.read_text())
-        active = backup / "active_writer_sources"
-        for path in sorted(active.glob("*/*/*")):
-            relative = str(path.relative_to(active))
-            parts = Path(relative).parts
-            if (path.is_file() and len(parts) == 3 and SESSION.fullmatch(parts[0])
-                    and parts[1] in {"logs", "execution_traces", "prediction_traces"}
-                    and (path.suffix == ".csv" or path.name.endswith(".log"))):
-                sources[relative] = (path, mapping)
+                        sources[str(path.relative_to(root))] = path
     return sources
 
 
@@ -134,28 +118,14 @@ def _included_log_snapshot(source, destination):
     return False
 
 
-def _rows(path, mapping):
+def _rows(path):
     with path.open(newline="", encoding="utf-8") as handle:
         reader = csv.DictReader(handle)
-        fields = []
-        for key in reader.fieldnames or []:
-            if key == "strategy_id":
-                key = "instance_id"
-            elif "__" in key:
-                owner, suffix = key.rsplit("__", 1)
-                key = mapping.get(owner, owner) + "__" + suffix
-            fields.append(key)
         for original in reader:
             # An old running process may currently be writing its last row.
             if None in original or any(value is None for value in original.values()):
                 continue
-            row = dict(zip(fields, original.values()))
-            if "instance_id" in row:
-                row["instance_id"] = mapping.get(row["instance_id"], row["instance_id"])
-            if "schema_version" in row:
-                row["schema_version"] = SCHEMA_VERSION
-                row.setdefault("trader_login", "")
-            yield row
+            yield original
 
 
 def prepare_output(root):
@@ -185,7 +155,7 @@ def prepare_output(root):
     imported_log_bytes = 0
     pending_log_bytes = 0
     try:
-        for relative, (source, mapping) in _sources(root).items():
+        for relative, source in _sources(root).items():
             stat = source.stat()
             fingerprint = [str(source), stat.st_size, stat.st_mtime_ns]
             previous = state.get(relative, {})
@@ -203,13 +173,13 @@ def prepare_output(root):
                     continue
                 if kind not in writers:
                     writers[kind] = AppendCsv(root / "execution_traces" / f"{kind}.csv", fields)
-                for row in _rows(source, mapping):
+                for row in _rows(source):
                     writers[kind].writerow(row)
                 writers[kind].flush()
                 os.fsync(writers[kind].handle.fileno())
             elif "/prediction_traces/" in relative:
                 name = re.sub(r"_\d{8}T\d{12}Z$", "", source.stem) + ".csv"
-                records = list(_rows(source, mapping))
+                records = list(_rows(source))
                 if not records:
                     continue
                 ids = list(dict.fromkeys(key.rsplit("__", 1)[0] for key in records[0] if "__" in key))
@@ -245,18 +215,8 @@ def prepare_output(root):
                         continue
                     _save(pending_path, {"source": relative, "end": end, "before": target.tell()})
                     handle.seek(offset)
-                    replacements = [(f"{prefix}{old}".encode(), f"{new_prefix}{new}".encode())
-                                    for old, new in sorted(mapping.items(), key=lambda item: -len(item[0]))
-                                    for prefix, new_prefix in (("strategy_id=", "instance_id="), ("strategy=", "strategy="), ("id=", "id="))]
-                    if replacements:
-                        while handle.tell() < end:
-                            line = handle.readline(end - handle.tell())
-                            for old, new in replacements:
-                                line = line.replace(old, new)
-                            target.write(line)
-                    else:
-                        while handle.tell() < end:
-                            target.write(handle.read(min(1024 * 1024, end - handle.tell())))
+                    while handle.tell() < end:
+                        target.write(handle.read(min(1024 * 1024, end - handle.tell())))
                     target.flush()
                     os.fsync(target.fileno())
                 state[relative] = {"fingerprint": fingerprint, "offset": end}

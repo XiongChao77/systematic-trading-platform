@@ -8,7 +8,7 @@ from math import isfinite
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
-from trade.recording.bitget_portfolio_details import latest_portfolio_report
+from trade.recording.portfolio_details import latest_portfolio_report
 
 
 PREVIEW_SIZE = (1200, 630)

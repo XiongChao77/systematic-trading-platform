@@ -65,7 +65,7 @@ export function mountOverview(container, context) {
         <div class="live-portfolio-summary">
           <section class="panel live-portfolio-chart-panel">
             <h2>Performance Summary</h2>
-            <p role="status" data-role="notice">Loading archived Bitget performance…</p>
+            <p role="status" data-role="notice">Loading archived portfolio performance…</p>
             <dl class="live-portfolio-metrics" data-role="metrics"></dl>
           </section>
           <section class="panel live-portfolio-chart-panel">
@@ -192,7 +192,7 @@ export function mountOverview(container, context) {
 
   function renderDetails(details) {
     find("details-coverage").textContent = details
-      ? `Archived Bitget trades · ${details.coverage_start} to ${details.as_of.slice(0, 16).replace("T", " ")} UTC · USDT`
+      ? `Archived portfolio trades · ${details.coverage_start} to ${details.as_of.slice(0, 16).replace("T", " ")} UTC · USDT`
       : "Waiting for archived trading statistics.";
     renderRows("periods", details ? details.periods.map(row => [
       row.label, row.return, row.profit, row.trades, row.win_rate,
@@ -217,8 +217,8 @@ export function mountOverview(container, context) {
     const status = find("growth-status");
     status.classList.toggle("portfolio-warning", !data.length);
     status.textContent = data.length
-      ? "Bitget cumulative realized return, adjusted for deposits and withdrawals."
-      : "Waiting for archived Bitget returns.";
+      ? "Portfolio cumulative realized return, adjusted for deposits and withdrawals."
+      : "Waiting for archived portfolio returns.";
     if (data.length) {
       const lastDay = Date.parse(data.at(-1).time);
       for (let offset = 1; offset <= GROWTH_FUTURE_DAYS; offset += 1) {
@@ -233,12 +233,12 @@ export function mountOverview(container, context) {
     const venues = new Map();
     for (const item of liveItems) {
       const venue = item.venue.toLowerCase();
-      if (!CRYPTO_VENUE_LABELS.has(venue) || !item.account_id || item.status === "stopped") continue;
+      if (!CRYPTO_VENUE_LABELS.has(venue) || !item.strategy_id || item.status === "stopped") continue;
       if (!venues.has(venue)) venues.set(venue, new Map());
       const accounts = venues.get(venue);
-      const accountId = String(item.account_id);
-      if (!accounts.has(accountId)) accounts.set(accountId, { baselines: new Set(), snapshot: null });
-      const account = accounts.get(accountId);
+      const strategyId = item.strategy_id;
+      if (!accounts.has(strategyId)) accounts.set(strategyId, { baselines: new Set(), snapshot: null });
+      const account = accounts.get(strategyId);
       if (Number.isFinite(item.initial_balance)) account.baselines.add(item.initial_balance);
       const observed = Date.parse(item.account_updated_at);
       if (item.available && Number.isFinite(item.balance) && Number.isFinite(item.equity)
@@ -247,7 +247,8 @@ export function mountOverview(container, context) {
       }
     }
 
-    let bitget;
+    let totalEquity = 0;
+    let oldestObservation = Infinity;
     let incomplete = false;
     let markup = "";
     for (const [venue, label] of CRYPTO_VENUE_LABELS) {
@@ -259,9 +260,11 @@ export function mountOverview(container, context) {
       const equity = complete ? values.reduce((sum, account) => sum + account.snapshot.equity, 0) : null;
       const initial = values.every(account => account.baselines.size === 1)
         ? values.reduce((sum, account) => sum + account.baselines.values().next().value, 0) : null;
-      if (venue === "bitget") {
-        const observed = complete ? Math.min(...values.map(account => account.snapshot.observed)) : null;
-        bitget = { equity, observed };
+      if (complete) {
+        oldestObservation = Math.min(oldestObservation, ...values.map(account => account.snapshot.observed));
+        totalEquity += equity;
+      } else {
+        totalEquity = NaN;
       }
       incomplete ||= !complete || initial === null;
       const pnl = complete ? equity - balance : null;
@@ -269,18 +272,18 @@ export function mountOverview(container, context) {
         ${venues.size > 1 ? `<h3>${label}</h3>` : ""}
         <dl class="live-portfolio-metrics">
           <div class="panel"><dt>Initial Balance</dt><dd class="${initial === null ? "portfolio-warning" : ""}">${amount(initial)}</dd></div>
-          <div class="panel"><dt>Total Balance</dt><dd class="${balance === null ? "portfolio-warning" : ""}">${amount(balance)}</dd></div>
+          <div class="panel"><dt title="Sum of strategy balances, excluding unallocated funds and unrealized PnL">Total Balance</dt><dd class="${balance === null ? "portfolio-warning" : ""}">${amount(balance)}</dd></div>
           <div class="panel"><dt>Unrealized PnL</dt><dd class="${pnl === null ? "portfolio-warning" : pnlTone(pnl)}">${formatMoney(pnl, true)}</dd></div>
-          <div class="panel"><dt>Total Equity</dt><dd class="${equity === null ? "portfolio-warning" : "portfolio-equity"}">${amount(equity)}</dd></div>
+          <div class="panel"><dt>Allocated Equity</dt><dd class="${equity === null ? "portfolio-warning" : "portfolio-equity"}">${amount(equity)}</dd></div>
         </dl>
       </div>`;
     }
     const latest = find("growth-latest");
-    latest.hidden = !Number.isFinite(bitget?.equity);
+    latest.hidden = !Number.isFinite(totalEquity) || !Number.isFinite(oldestObservation);
     if (!latest.hidden) {
-      const timestamp = new Date(bitget.observed).toISOString().slice(0, 19).replace("T", " ");
-      find("growth-time").textContent = `Bitget equity · ${timestamp} UTC`;
-      find("growth-equity").textContent = `${amount(bitget.equity)} USDT`;
+      const timestamp = new Date(oldestObservation).toISOString().slice(0, 19).replace("T", " ");
+      find("growth-time").textContent = `Portfolio equity · ${timestamp} UTC`;
+      find("growth-equity").textContent = `${amount(totalEquity)} USDT`;
     }
     if (markup !== liveMarkup) {
       find("live-metrics").innerHTML = markup;
@@ -310,7 +313,7 @@ export function mountOverview(container, context) {
     const { metrics, growth_series: rows } = payload;
     report = payload;
     const startDate = inceptionDate.format(new Date(payload.strategy_start));
-    find("portfolio-subtitle").textContent = `Bitget · USDT · Since ${startDate}`;
+    find("portfolio-subtitle").textContent = `Portfolio · USDT · Since ${startDate}`;
     renderValue(find("return"), metrics?.total_return, ratio, pnlTone(metrics?.total_return));
     renderValue(find("annualized-return"), metrics?.annualized_return, ratio, pnlTone(metrics?.annualized_return));
     find("annualized-return-label").title = metrics?.days < 365
@@ -355,11 +358,11 @@ export function mountOverview(container, context) {
       const stale = payload.as_of?.slice(0, 10) < utcDate(Date.now());
       find("notice").classList.toggle("portfolio-warning", !payload.available || !metrics || stale);
       if (!payload.available) {
-        find("notice").textContent = "No archived Bitget performance is available.";
+        find("notice").textContent = "No archived portfolio performance is available.";
       } else {
         find("notice").textContent = metrics
           ? `${metrics.start} to ${metrics.end} UTC${stale ? " · Update pending" : ""}`
-          : "Waiting for archived Bitget valuations.";
+          : "Waiting for archived portfolio valuations.";
         if (payload.updated_at !== report?.updated_at || payload.runner_id !== report?.runner_id) render(payload);
       }
     } catch {

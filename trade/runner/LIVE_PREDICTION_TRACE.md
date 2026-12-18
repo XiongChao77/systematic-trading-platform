@@ -64,11 +64,8 @@ strictly append-only journals.
 Startup imports historical timestamped directories before opening the live
 writers. Source checkpoints avoid reimporting unchanged files; changed CSVs are
 replayed through deduplication, and logs import only their new complete lines.
-Original session directories remain untouched. Open-file sources preserved by
-the previous identity migration are included automatically, with ID conversion.
-Stop the old runner before starting the new one; its final tail is imported at
-startup. The new writer lock prevents two updated runners sharing one output
-folder, but cannot lock an old executable that does not implement this protocol.
+Original session directories remain untouched. The writer lock prevents two
+runners from sharing one output folder.
 `initial.json` and `order_owners.json` remain directly in the runner directory.
 
 To import newly appended historical tails without starting trading:
@@ -91,9 +88,9 @@ Market columns use the canonical raw candle schema. Predictions use wide
 strategy-specific columns:
 
 ```text
-<instance_id>__pred
-<instance_id>__pred_prob
-<instance_id>__net_score
+<strategy_id>__pred
+<strategy_id>__pred_prob
+<strategy_id>__net_score
 ```
 
 The trace remains valid raw market data for batch inference. Extra trace and
@@ -108,7 +105,7 @@ python -m trade.runner.live_prediction_replay \
   --market-trace /path/to/feed_trace.csv \
   --output /tmp/replay_predictions.csv \
   --backtest-predictions /path/to/feed_trace.csv \
-  --instance-id INSTANCE_ID
+  --strategy-id STRATEGY_ID
 ```
 
 For exact session replay, use the preserved per-session historical trace.

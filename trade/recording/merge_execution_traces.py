@@ -54,18 +54,7 @@ def _earliest_time(*values: object) -> str:
 
 
 def _scope(row: dict[str, str]) -> str:
-    if row.get("trader_login"):
-        return f"trader_login:{row['trader_login']}"
-    account_id = row.get("account_id", "")
-    if account_id:
-        return f"account:{account_id}"
-    return ":".join(
-        (
-            "strategy",
-            row.get("runner_id", ""),
-            row.get("instance_id", ""),
-        )
-    )
+    return json.dumps([row["strategy_id"], row.get("trader_login") or row.get("account_id")])
 
 
 def _external_key(
@@ -123,7 +112,7 @@ def _legacy_identity(path: Path, row: dict[str, str]) -> dict[str, str]:
         "schema_version": "1",
         "runner_id": _runner_id_from_filename(path),
         "run_id": _run_id_from_path(path),
-        "instance_id": row.get("instance_id", ""),
+        "strategy_id": row.get("strategy_id", ""),
         "strategy_hash": row.get("strategy_hash", ""),
         "venue": row.get("venue", ""),
         "account_id": "",

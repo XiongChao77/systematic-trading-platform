@@ -34,13 +34,16 @@ uses HMAC-SHA256 credentials. Credential values are not included in configuratio
 or logs. Keep the directory outside version control.
 
 The venue reads the symbol's current margin mode and account position mode.
-It supports both `one_way_mode` and `hedge_mode`, with one active position per
-symbol. Configure leverage and margin mode in Bitget before starting the runner;
-the venue does not change them. Broker leverage and commission settings should
-match the exchange account. Use a dedicated account/symbol for each strategy:
-existing positions or pending orders prevent a new entry.
+The [live runner](../../../VENUE_ARCHITECTURE.md) requires hedge mode.
+It submits quantity-specific loss and profit plans per strategy. Strategies
+can share a symbol and direction. Configure leverage and margin mode before
+starting the runner.
 
-## Execution behavior
+## Standalone adapter behavior
+
+Direct adapter calls support both one-way and hedge mode with one active
+position per symbol. Use a dedicated symbol for these calls. The manual
+round-trip command must never share an active runner's account.
 
 - Quantities are base-asset units. Contract lot sizes, price ticks, minimum
   notional and maximum order sizes are validated before entry.

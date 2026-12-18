@@ -19,7 +19,7 @@ from trade.runner.initial_state import initialize_strategies
 
 def pipeline(name, balance=100):
     return NS(
-        spec=NS(instance_id=name, hash_id=f"hash-{name}"),
+        spec=NS(strategy_id=name, hash_id=f"hash-{name}"),
         venue=NS(get_dashboard_balance=Mock(return_value=NS(balance=balance))),
     )
 

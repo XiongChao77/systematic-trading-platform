@@ -41,7 +41,7 @@ class AppendCsv:
         # A venue deal is the same fill even if recovered under a new execution ID.
         if "is_aggregate" in values and values.get("deal_id") and values.get("is_aggregate") == "false":
             values = {key: values.get(key, "") for key in
-                      ("venue", "account_id", "trader_login", "venue_symbol", "order_id", "deal_id")}
+                      ("strategy_id", "venue", "account_id", "trader_login", "venue_symbol", "order_id", "deal_id")}
         return hashlib.sha256(json.dumps(values, sort_keys=True).encode()).digest()
 
     def writerow(self, row):

@@ -22,6 +22,7 @@ from urllib.parse import urlencode
 import requests
 import websocket
 
+from trade.venue.live.account_identity import API_KEY_FILES as KEY_FILES_BY_VENUE, execution_account_id
 from trade.core.dashboard_base import (
     collect_dashboard,
     AccountBalance,
@@ -37,15 +38,15 @@ from trade.core.execution import (
     ExecutionOrder,
 )
 from trade.core.protocol import OrderType, PositionDir, PositionView
-from trade.core.venue_base import VenueBase
+from trade.venue.live.crypto_exchange_venue import CryptoExchangeVenue, SubmissionRejected
 from trade.monitoring.request_budget import binance_dashboard_budget
 
 
-class BinanceVenue(VenueBase, AccountDashboard):
+class BinanceVenue(CryptoExchangeVenue, AccountDashboard):
     """Binance USD-M futures venue with fail-closed bracket creation."""
 
     BASE_URL = "https://fapi.binance.com"
-    API_KEY_FILES = ("hmac_api_key", "binance_api_key")
+    API_KEY_FILES = KEY_FILES_BY_VENUE["binance"]
     API_SECRET_FILES = ("hmac_secret", "binance_api_secret")
     USER_STREAM_URL = "wss://fstream.binance.com/ws/{listen_key}"
     USER_STREAM_RECONNECT_SECONDS = 5.0
@@ -65,6 +66,7 @@ class BinanceVenue(VenueBase, AccountDashboard):
         session: requests.Session | None = None,
         timeout: float = 10.0,
         enable_user_stream: bool = True,
+        managed: bool = False,
     ):
         self.symbol = str(symbol).upper()
         self.magic = str(magic or "financial-ml-system")
@@ -79,6 +81,7 @@ class BinanceVenue(VenueBase, AccountDashboard):
         self._dashboard_sessions_lock = threading.Lock()
         self._protective_order_lock = threading.RLock()
         self._protective_orders: dict[str, dict[str, Any]] = {}
+        self.user_stream_connected = False
         self._user_stream_enabled = bool(enable_user_stream)
         self._user_stream_stop = threading.Event()
         self._user_stream_lock = threading.RLock()
@@ -94,7 +97,9 @@ class BinanceVenue(VenueBase, AccountDashboard):
                 self._load_filters()
             )
             self.hedge_mode = self._load_hedge_mode()
-            self._restore_owned_protective_orders()
+            self.managed = managed
+            if not managed:
+                self._restore_owned_protective_orders()
             if self._user_stream_enabled:
                 self._start_user_stream()
         except Exception:
@@ -165,7 +170,10 @@ class BinanceVenue(VenueBase, AccountDashboard):
                         f"HTTP {response.status_code}"
                     ) from exc
                 if not response.ok:
-                    raise RuntimeError(
+                    error = SubmissionRejected if response.status_code == 400 and body.get("code") not in (
+                        -1006, -1007, -4116,
+                    ) else RuntimeError
+                    raise error(
                         f"Binance request failed for {path}: HTTP {response.status_code}, "
                         f"code={body.get('code')}, message={body.get('msg')}"
                     )
@@ -265,7 +273,26 @@ class BinanceVenue(VenueBase, AccountDashboard):
         )
 
     def get_execution_account_id(self) -> str:
-        return hashlib.sha256(self.api_key.encode("utf-8")).hexdigest()[:16]
+        return execution_account_id("binance", self.api_key)
+
+    def _current_leverage(self) -> int:
+        rows = self._request("GET", "/fapi/v1/symbolConfig", {"symbol": self.symbol}, signed=True)
+        matches = [row for row in rows if row["symbol"] == self.symbol]
+        if len(matches) != 1:
+            raise RuntimeError(f"Expected one Binance symbol configuration for {self.symbol}")
+        return int(str(matches[0]["leverage"]))
+
+    def ensure_leverage(self, target: int) -> None:
+        current = self._current_leverage()
+        if current != target:
+            self.logger.info("Changing Binance leverage | symbol=%s from=%s to=%s", self.symbol, current, target)
+            self._request(
+                "POST", "/fapi/v1/leverage", {"symbol": self.symbol, "leverage": target}, signed=True
+            )
+            current = self._current_leverage()
+            if current != target:
+                raise RuntimeError(f"Binance leverage mismatch for {self.symbol}: expected {target}, got {current}")
+        self.logger.info("Binance leverage verified | symbol=%s leverage=%s", self.symbol, current)
 
     def normalize_order_quantity(self, size: float) -> float:
         quantity = self._floor_to_step(float(size), self.quantity_step)
@@ -494,6 +521,10 @@ class BinanceVenue(VenueBase, AccountDashboard):
                     app.close()
 
     def _on_user_stream_open(self, _app: websocket.WebSocketApp) -> None:
+        self.user_stream_connected = True
+        callback = getattr(self, "account_event", None)
+        if callback:
+            callback({"e": "reconnect"})
         self.logger.info("Binance user stream connected | symbol=%s", self.symbol)
 
     def _on_user_stream_error(self, _app: websocket.WebSocketApp, error: Any) -> None:
@@ -511,6 +542,10 @@ class BinanceVenue(VenueBase, AccountDashboard):
         message: str | None,
     ) -> None:
         if not self._user_stream_stop.is_set():
+            self.user_stream_connected = False
+            callback = getattr(self, "account_event", None)
+            if callback:
+                callback({"e": "disconnect"})
             self.logger.warning(
                 "Binance user stream closed | symbol=%s status=%s message=%s",
                 self.symbol,
@@ -538,6 +573,11 @@ class BinanceVenue(VenueBase, AccountDashboard):
             if app is not None:
                 app.close()
             return
+        callback = getattr(self, "account_event", None)
+        if callback and event_type in (
+            "ACCOUNT_UPDATE", "ORDER_TRADE_UPDATE", "ALGO_UPDATE", "CONDITIONAL_ORDER_TRIGGER_REJECT"
+        ):
+            callback(payload)
         relevant = False
         if event_type == "ACCOUNT_UPDATE":
             positions = payload.get("a", {}).get("P", [])
@@ -546,7 +586,9 @@ class BinanceVenue(VenueBase, AccountDashboard):
             order = payload.get("o", {})
             self._record_user_stream_execution(payload, order)
             relevant = order.get("s") == self.symbol and order.get("X") == "FILLED"
-        if not relevant or self._position() is not None:
+        if relevant and not getattr(self, "managed", False):
+            self.notify_account_change()
+        if getattr(self, "managed", False) or not relevant or self._position() is not None:
             return
         self._cancel_owned_protective_orders(
             reason=f"user_stream_{event_type.lower()}",
@@ -1620,3 +1662,40 @@ class BinanceVenue(VenueBase, AccountDashboard):
             session.close()
         self._stop_user_stream()
         self.session.close()
+
+    def managed_orders(self):
+        regular = self._request("GET", "/fapi/v1/openOrders", {"symbol": self.symbol}, signed=True)
+        plans = self._request("GET", "/fapi/v1/openAlgoOrders", {"symbol": self.symbol}, signed=True)
+        return {r["clientOrderId"]: str(r["orderId"]) for r in regular} | {
+            r["clientAlgoId"]: str(r["algoId"]) for r in plans
+        }
+
+    def managed_submit(self, role, direction, quantity, client_id, trigger):
+        buy = (role == "open") == (direction == "long")
+        params = dict(
+            symbol=self.symbol,
+            positionSide=direction.upper(),
+            side="BUY" if buy else "SELL",
+            quantity=format(quantity, "f"),
+        )
+        if trigger is not None:
+            params.update(
+                algoType="CONDITIONAL",
+                clientAlgoId=client_id,
+                workingType="MARK_PRICE",
+                type="STOP_MARKET" if role == "sl" else "TAKE_PROFIT_MARKET",
+                triggerPrice=self._trigger_price(float(trigger)),
+            )
+            result = self._request("POST", "/fapi/v1/algoOrder", params, signed=True)
+            return str(result["algoId"]), result
+        params.update(type="MARKET", newOrderRespType="RESULT", newClientOrderId=client_id)
+        result = self._request("POST", "/fapi/v1/order", params, signed=True)
+        result["_trace_client_order_id"] = client_id
+        result["_trace_submitted_quantity"] = float(quantity)
+        return str(result["orderId"]), result
+
+    def managed_cancel(self, client_id, order_id):
+        self._request("DELETE", "/fapi/v1/algoOrder", {"algoId": order_id}, signed=True)
+
+    def managed_client_id(self, role, execution_id):
+        return self._new_client_order_id(role, execution_id)
