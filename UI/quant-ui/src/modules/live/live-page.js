@@ -490,12 +490,12 @@ function renderStatus(value, available) {
 }
 
 function statusPillTone(value, available) {
-  if (!available || !value) return "";
+  if (!available || !value || value === "market_closed") return "";
   return value === "running" ? "success" : value === "paused" ? "busy" : "error";
 }
 
 function statusValueTone(value, available) {
-  if (!available || !value) return "";
+  if (!available || !value || value === "market_closed") return "";
   return value === "running" ? "positive" : value === "paused" ? "" : "negative";
 }
 
@@ -574,6 +574,7 @@ function formatDuration(value) {
 
 function titleCase(value) {
   if (!value) return "—";
+  if (value === "market_closed") return "Market Closed";
   const text = String(value).replaceAll("_", " ");
   return text.charAt(0).toUpperCase() + text.slice(1);
 }

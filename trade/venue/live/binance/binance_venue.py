@@ -14,6 +14,7 @@ import os
 import re
 import threading
 import time
+import uuid
 from datetime import datetime, timezone
 from decimal import Decimal, ROUND_DOWN
 from typing import Any, Iterable
@@ -48,7 +49,11 @@ class BinanceVenue(CryptoExchangeVenue, AccountDashboard):
     BASE_URL = "https://fapi.binance.com"
     API_KEY_FILES = KEY_FILES_BY_VENUE["binance"]
     API_SECRET_FILES = ("hmac_secret", "binance_api_secret")
-    USER_STREAM_URL = "wss://fstream.binance.com/ws/{listen_key}"
+    USER_STREAM_EVENTS = (
+        "ORDER_TRADE_UPDATE", "ACCOUNT_UPDATE", "ALGO_UPDATE",
+        "CONDITIONAL_ORDER_TRIGGER_REJECT", "listenKeyExpired",
+    )
+    USER_STREAM_URL = "wss://fstream.binance.com/private/ws?listenKey={listen_key}&events=" + "/".join(USER_STREAM_EVENTS)
     USER_STREAM_RECONNECT_SECONDS = 5.0
     USER_STREAM_KEEPALIVE_SECONDS = 30.0 * 60.0
     TRADE_HISTORY_LIMIT = 1000
@@ -82,6 +87,11 @@ class BinanceVenue(CryptoExchangeVenue, AccountDashboard):
         self._protective_order_lock = threading.RLock()
         self._protective_orders: dict[str, dict[str, Any]] = {}
         self.user_stream_connected = False
+        self.stream_id = None
+        self.stream_reconnects = 0
+        self.subscription_status = "not_requested"
+        self.account_logger = self.logger
+        self.last_stream_event_at = None
         self._user_stream_enabled = bool(enable_user_stream)
         self._user_stream_stop = threading.Event()
         self._user_stream_lock = threading.RLock()
@@ -521,18 +531,46 @@ class BinanceVenue(CryptoExchangeVenue, AccountDashboard):
                     app.close()
 
     def _on_user_stream_open(self, _app: websocket.WebSocketApp) -> None:
+        if self.stream_id is not None:
+            self.stream_reconnects += 1
+        self.stream_id = uuid.uuid4().hex[:12]
+        self.subscription_status = "pending"
+        self.last_stream_event_at = None
         self.user_stream_connected = True
         callback = getattr(self, "account_event", None)
         if callback:
-            callback({"e": "reconnect"})
-        self.logger.info("Binance user stream connected | symbol=%s", self.symbol)
+            callback({"e": "reconnect", "_stream_id": self.stream_id})
+        self.logger.info(
+            "Binance user stream connected | stream_id=%s reconnects=%d symbol=%s",
+            self.stream_id, self.stream_reconnects, self.symbol,
+        )
+        # The URL subscribes. This query only observes the server's subscription state.
+        try:
+            _app.send(json.dumps({"method": "LIST_SUBSCRIPTIONS", "id": 1}))
+        except Exception as exc:
+            self.subscription_status = "query_failed"
+            self.logger.warning("Binance subscription query failed | stream_id=%s error=%s",
+                                self.stream_id, type(exc).__name__)
+
+    def _log_subscriptions(self, payload):
+        # Binance includes the listen key in every item. Only emit known event names.
+        items = payload.get("result")
+        names = self.USER_STREAM_EVENTS
+        received = [
+            name for name in names
+            if isinstance(items, list) and f"{self._user_stream_listen_key}@{name}" in items
+        ]
+        missing = [name for name in names if name not in received]
+        self.subscription_status = "incomplete" if missing else "confirmed"
+        log = self.logger.warning if missing else self.logger.info
+        log("Binance subscriptions | stream_id=%s status=%s events=%s missing=%s",
+            self.stream_id, self.subscription_status, ",".join(received), ",".join(missing) or "none")
 
     def _on_user_stream_error(self, _app: websocket.WebSocketApp, error: Any) -> None:
         if not self._user_stream_stop.is_set():
             self.logger.warning(
-                "Binance user stream error | symbol=%s error=%s",
-                self.symbol,
-                error,
+                "Binance user stream error | stream_id=%s symbol=%s error=%s status=%s",
+                self.stream_id, self.symbol, type(error).__name__, getattr(error, "status_code", None),
             )
 
     def _on_user_stream_close(
@@ -545,12 +583,10 @@ class BinanceVenue(CryptoExchangeVenue, AccountDashboard):
             self.user_stream_connected = False
             callback = getattr(self, "account_event", None)
             if callback:
-                callback({"e": "disconnect"})
+                callback({"e": "disconnect", "_stream_id": self.stream_id})
             self.logger.warning(
-                "Binance user stream closed | symbol=%s status=%s message=%s",
-                self.symbol,
-                status_code,
-                message,
+                "Binance user stream closed | stream_id=%s symbol=%s status=%s",
+                self.stream_id, self.symbol, status_code,
             )
 
     def _on_user_stream_message(
@@ -558,11 +594,30 @@ class BinanceVenue(CryptoExchangeVenue, AccountDashboard):
         _app: websocket.WebSocketApp,
         raw_message: str,
     ) -> None:
+        received_ms = time.time_ns() // 1_000_000
         try:
             payload = json.loads(raw_message)
+            if payload.get("id") == 1 and "e" not in payload:
+                self._log_subscriptions(payload)
+                return
+            self.last_stream_event_at = time.monotonic()
+            # Log each wallet-wide event once across the strategy sockets.
+            if getattr(self, "account_event", None) or payload.get("e") == "listenKeyExpired":
+                payload["_received_ms"] = received_ms
+                payload["_stream_id"] = self.stream_id
+                order = payload["o"] if isinstance(payload.get("o"), dict) else {}
+                self.account_logger.info(
+                    "Binance stream event | stream_id=%s received_ms=%d event=%s event_ms=%s "
+                    "event_symbol=%s order_id=%s client_id=%s trade_id=%s execution=%s status=%s "
+                    "quantity=%s cumulative_quantity=%s",
+                    self.stream_id, received_ms, payload.get("e"), payload.get("E"),
+                    order.get("s"), order.get("i", order.get("aid")), order.get("c", order.get("caid")),
+                    order.get("t"), order.get("x"), order.get("X"), order.get("l"), order.get("z"),
+                )
             self._handle_user_stream_event(payload)
-        except Exception:
-            self.logger.exception("Failed to process Binance user stream event")
+        except Exception as exc:
+            self.logger.error("Failed to process Binance user stream event | stream_id=%s error=%s",
+                              self.stream_id, type(exc).__name__)
 
     def _handle_user_stream_event(self, payload: dict[str, Any]) -> None:
         event_type = str(payload.get("e", ""))

@@ -4,6 +4,7 @@ from contextlib import closing
 from dataclasses import replace
 from datetime import datetime, timezone, timedelta
 import json
+import logging
 from pathlib import Path
 import threading
 import time
@@ -65,7 +66,11 @@ class CryptoAccountManager:
         if self.key[0] == "binance" and getattr(first.venue, "_user_stream_enabled", False):
             # Each Binance socket carries the entire wallet. Consume one ordered
             # stream for the ledger, retaining per-strategy execution traces.
+            # Avoid attributing wallet-wide diagnostics to the first strategy.
+            if isinstance(self.logger, logging.LoggerAdapter):
+                self.logger = self.logger.logger
             self.events = BinanceEvents(self)
+            first.venue.account_logger = self.logger
             first.venue.account_event = self.events.receive
             self.events.connected = first.venue.user_stream_connected
         self.revision = None
@@ -415,6 +420,12 @@ class CryptoAccountManager:
             )
         if trigger and not was_pending:
             self.pending.discard(sid)
+        if self.events:
+            self.logger.info(
+                "Binance order acknowledged | strategy_id=%s symbol=%s role=%s client_id=%s "
+                "order_id=%s quantity=%s executed_quantity=%s",
+                sid, venue.symbol, role, cid, oid, quantity, result.get("executedQty"),
+            )
         return result
 
     def _active(self, sid):
@@ -427,9 +438,30 @@ class CryptoAccountManager:
 
     def cancel(self, sid, cid, oid):
         venue = self.venues[sid]
-        venue.managed_cancel(cid, oid)
-        if cid in venue.managed_orders():
-            raise RuntimeError(f"Cancellation not confirmed for {cid}")
+        started = time.monotonic()
+        if self.events:
+            self.logger.info(
+                "Binance protective cancel started | strategy_id=%s symbol=%s client_id=%s algo_id=%s start_ms=%d",
+                sid, venue.symbol, cid, oid, now_ms(),
+            )
+        acknowledged = None
+        confirmed = False
+        try:
+            venue.managed_cancel(cid, oid)
+            acknowledged = time.monotonic()
+            if cid in venue.managed_orders():
+                raise RuntimeError(f"Cancellation not confirmed for {cid}")
+            confirmed = True
+        finally:
+            if self.events:
+                log = self.logger.info if confirmed else self.logger.warning
+                log(
+                    "Binance protective cancel finished | strategy_id=%s symbol=%s client_id=%s algo_id=%s "
+                    "confirmed=%s ack_ms=%s total_ms=%.1f",
+                    sid, venue.symbol, cid, oid, confirmed,
+                    round((acknowledged - started) * 1000, 1) if acknowledged is not None else None,
+                    (time.monotonic() - started) * 1000,
+                )
         with closing(connect(self.path)) as db, db:
             db.execute(
                 """UPDATE order_ownership SET status='done' WHERE venue=? AND
@@ -562,12 +594,21 @@ class CryptoAccountManager:
                 self.events.check()
             return
         except (RecoveryRequired, ValueError, KeyError) as error:
-            self.logger.info("Recovering shared account %s: %s", self.key, error)
+            self.logger.info("Recovering shared account %s: %s | awaiting=%s", self.key, error, awaiting)
+            self.events.log_health(force=True)
+            self.events.log_pending()
         except Exception:
             self.reconciled = False
             raise
         self.reconciled = False
-        self.refresh()
+        started = time.monotonic()
+        try:
+            self.refresh()
+        finally:
+            self.logger.info(
+                "Binance recovery finished | account=%s reconciled=%s pending=%s elapsed_ms=%.1f",
+                self.key[1], self.reconciled, sorted(self.pending), (time.monotonic() - started) * 1000,
+            )
 
     def _monitor(self):
         while True:
@@ -583,6 +624,7 @@ class CryptoAccountManager:
                     if self.stop.is_set():
                         break
                     if self.events:
+                        self.events.log_health()
                         self.sync_events()
                     else:
                         self.refresh()

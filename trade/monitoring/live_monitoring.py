@@ -111,6 +111,12 @@ class LiveStateRegistry:
             return "disabled"
         if connection is not None and connection["status"] != "ready":
             return "paused"
+        if (
+            status == "running"
+            and pipeline.spec.venue_config.venue.casefold() == "ctrader"
+            and pipeline.venue.market_is_scheduled_closed()
+        ):
+            return "market_closed"
         return status
 
     def record_prediction(self, pipeline, predicted_row, market, updated_at):

@@ -105,7 +105,7 @@ class StrategySnapshot(StrictModel):
     risk_per_trade_pct: float = Field(ge=0.0, le=1.0)
     max_daily_loss_pct: float = Field(ge=0.0, le=1.0)
     max_holding_seconds: float | None = Field(default=None, ge=0.0)
-    status: Literal["running", "disabled", "paused", "stopped"]
+    status: Literal["running", "market_closed", "disabled", "paused", "stopped"]
     connection: ConnectionSnapshot | None = None
     dashboard_age_seconds: float | None = Field(default=None, ge=0.0)
     account_updated_at: AwareDatetime | None = None

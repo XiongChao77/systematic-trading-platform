@@ -24,8 +24,9 @@ class BinanceHistory:
         self.secret = BinanceVenue._load_first(directory, BinanceVenue.API_SECRET_FILES).encode()
 
     def get(self, path, **params):
-        for delay in (0.15, 1, 3):
-            time.sleep(delay)
+        for delay in (0, 1, 3):
+            if delay:
+                time.sleep(delay)
             query = urlencode(dict(**params, recvWindow=10000, timestamp=time.time_ns() // 1_000_000))
             signature = hmac.new(self.secret, query.encode(), hashlib.sha256).hexdigest()
             try:

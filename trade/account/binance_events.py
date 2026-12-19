@@ -1,5 +1,6 @@
 """Apply Binance user data to one shared ledger under the account manager lock."""
 
+import sqlite3
 import time
 from contextlib import closing
 from dataclasses import replace
@@ -57,13 +58,71 @@ class BinanceEvents:
         self.latest = 0
         self.partial_deadline = None
         self.connected = True
+        self.next_health = 0
+        self.received = 0
+        self.applied_fills = 0
 
     def receive(self, payload):
         # Never wait for REST or the manager lock on the socket thread.
+        queued_at = time.monotonic()
         if payload["e"] in ("disconnect", "reconnect"):
             self.connected = payload["e"] == "reconnect"
-        self.queue.put(payload)
+        else:
+            self.received += 1
+        queued_ms = time.time_ns() // 1_000_000
+        received_ms = payload.get("_received_ms", queued_ms)
+        self.queue.put((queued_at, received_ms, payload))
         self.manager.changed.set()
+        order = payload["o"] if isinstance(payload.get("o"), dict) else {}
+        self.manager.logger.info(
+            "Binance account event queued | stream_id=%s event=%s event_ms=%s order_id=%s "
+            "trade_id=%s receive_to_queue_ms=%d queue_size=%d",
+            payload.get("_stream_id"), payload["e"], payload.get("E"),
+            order.get("i", order.get("aid")), order.get("t"), queued_ms - received_ms, self.queue.qsize(),
+        )
+
+    def log_health(self, *, force=False):
+        now = time.monotonic()
+        if not force and now < self.next_health:
+            return
+        self.next_health = now + 60
+        m = self.manager
+        venue = next(iter(m.venues.values()))
+        last_event_at = getattr(venue, "last_stream_event_at", None)
+        self.manager.logger.info(
+            "Binance stream health | account=%s stream_id=%s connected=%s subscriptions=%s "
+            "reconnects=%s last_event_age_ms=%s received=%d applied_fills=%d queue_size=%d pending=%s",
+            m.key[1], getattr(venue, "stream_id", None), self.connected,
+            getattr(venue, "subscription_status", None), getattr(venue, "stream_reconnects", None),
+            int((now - last_event_at) * 1000) if last_event_at is not None else None,
+            self.received, self.applied_fills, self.queue.qsize(), sorted(m.pending),
+        )
+
+    def log_pending(self):
+        """Read the pre-recovery ledger without waiting for a database writer."""
+        m = self.manager
+        if not m.pending:
+            return
+        try:
+            with closing(sqlite3.connect(m.path.absolute().as_uri() + "?mode=ro", uri=True, timeout=0)) as db:
+                rows = db.execute(
+                    """SELECT o.strategy_id,o.symbol,o.client_id,o.order_id,o.role,o.quantity,o.created_ms,
+                              count(f.record_id),coalesce(sum(json_extract(f.payload,'$.quantity')),0)
+                       FROM order_ownership o LEFT JOIN archive f
+                       ON f.venue=o.venue AND f.account_id=o.account_id AND f.symbol=o.symbol
+                       AND f.order_id=o.order_id AND f.stream='fills'
+                       WHERE o.venue=? AND o.account_id=? AND o.status='pending'
+                       GROUP BY o.client_id""", m.key,
+                ).fetchall()
+        except (sqlite3.Error, ValueError) as exc:
+            m.logger.warning("Binance pending diagnostics unavailable | error=%s", type(exc).__name__)
+            return
+        for sid, symbol, cid, oid, role, requested, created, count, quantity in rows:
+            m.logger.info(
+                "Binance pending order | strategy_id=%s symbol=%s client_id=%s order_id=%s role=%s "
+                "expected_quantity=%s booked_quantity=%s booked_fill_count=%d pending_ms=%d",
+                sid, symbol, cid, oid, role, requested, quantity, count, time.time_ns() // 1_000_000 - created,
+            )
 
     def reset(self, wallet, stamp):
         self.wallet = number(wallet)
@@ -90,6 +149,8 @@ class BinanceEvents:
             "SELECT 1 FROM archive WHERE venue=? AND account_id=? AND stream='fills' AND record_id=?",
             (*m.key, record.record_id),
         ).fetchone():
+            m.logger.info("Binance duplicate fill | strategy_id=%s order_id=%s trade_id=%s",
+                          sid, order["i"], order["t"])
             return
         data = record.payload
         if (
@@ -114,7 +175,10 @@ class BinanceEvents:
         total = previous + number(data["quantity"])
         complete = total == number(requested)
         if total != number(order["z"]) or total > number(requested) or complete != (order["X"] == "FILLED"):
-            raise RecoveryRequired("Missing or inconsistent partial fills")
+            raise RecoveryRequired(
+                f"Inconsistent fill order_id={order['i']} trade_id={order['t']} "
+                f"expected={requested} local_total={total} exchange_total={order['z']} status={order['X']}"
+            )
         account = accounts[sid]
         profit, wallet_fee, converted = account.fill(
             record.created_ms, data, side, db=db, record_id=record.record_id, venue=m.key[0]
@@ -171,6 +235,7 @@ class BinanceEvents:
         self.latest = max(stamp, self.latest)
 
     def apply(self, payload):
+        started = time.monotonic()
         m = self.manager
         kind = payload["e"]
         if kind == "disconnect":
@@ -248,6 +313,15 @@ class BinanceEvents:
         m.accounts, m.pending, m.revision = accounts, pending, revision
         m.real_equity, m.unallocated = real, available
         m.updated = datetime.now(UTC)
+        if owner:
+            self.applied_fills += 1
+            order = payload["o"]
+            m.logger.info(
+                "Binance fill applied | strategy_id=%s symbol=%s order_id=%s client_id=%s trade_id=%s "
+                "quantity=%s cumulative_quantity=%s status=%s position=%s pending=%s apply_ms=%.1f",
+                owner, order["s"], order["i"], order["c"], order["t"], order["l"], order["z"],
+                order["X"], accounts[owner].quantity, owner in pending, (time.monotonic() - started) * 1000,
+            )
         if owner and accounts[owner].pending_fees:
             m.bnb.wake.set()
         if owner and owner in pending:
@@ -264,13 +338,34 @@ class BinanceEvents:
     def drain(self, timeout=0):
         while True:
             try:
-                payload = self.queue.get(timeout=timeout)
+                queued_at, received_ms, payload = self.queue.get(timeout=timeout)
             except Empty:
                 return
             try:
+                # Measure delivery separately from time waiting for the account lock.
+                if payload["e"] == "ORDER_TRADE_UPDATE":
+                    order = payload["o"]
+                    if order.get("x") == "TRADE":
+                        trade_ms = order.get("T")
+                        event_ms = payload.get("E")
+                        self.manager.logger.info(
+                            "Binance fill received | symbol=%s order_id=%s trade_id=%s "
+                            "trade_to_receive_ms=%s event_to_receive_ms=%s queue_ms=%d",
+                            order.get("s"), order.get("i"), order.get("t"),
+                            received_ms - trade_ms if isinstance(trade_ms, int) else None,
+                            received_ms - event_ms if isinstance(event_ms, int) else None,
+                            int((time.monotonic() - queued_at) * 1000),
+                        )
                 self.apply(payload)
-            except Exception:
+            except Exception as exc:
                 self.manager.reconciled = False
+                order = payload["o"] if isinstance(payload.get("o"), dict) else {}
+                log = self.manager.logger.info if isinstance(exc, RecoveryRequired) else self.manager.logger.warning
+                log(
+                    "Binance event processing interrupted | stream_id=%s event=%s order_id=%s trade_id=%s error=%s",
+                    payload.get("_stream_id"), payload["e"], order.get("i", order.get("aid")),
+                    order.get("t"), type(exc).__name__,
+                )
                 raise
             timeout = 0
 
