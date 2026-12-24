@@ -157,7 +157,7 @@ class BinanceEvents:
             status == "done"
             or side != order["ps"].lower()
             or (role == "open") != (data["effect"] == "open")
-            or (oid and oid != record.order_id and (role in ("open", "close") or status == "pending"))
+            or (oid and oid != record.order_id and (role in ("open", "close", "expiry") or status == "pending"))
         ):
             raise RecoveryRequired("Order identity or direction mismatch")
         # A triggered conditional order has a different exchange ID from its parent.
@@ -173,8 +173,11 @@ class BinanceEvents:
             ZERO,
         )
         total = previous + number(data["quantity"])
-        complete = total == number(requested)
-        if total != number(order["z"]) or total > number(requested) or complete != (order["X"] == "FILLED"):
+        # The exchange can accept a smaller target than the original request.
+        accepted = number(order["q"]) if role == "tp" else number(requested)
+        complete = total == accepted
+        if (not ZERO < accepted <= number(requested) or total != number(order["z"])
+                or total > accepted or complete != (order["X"] == "FILLED")):
             raise RecoveryRequired(
                 f"Inconsistent fill order_id={order['i']} trade_id={order['t']} "
                 f"expected={requested} local_total={total} exchange_total={order['z']} status={order['X']}"
@@ -207,7 +210,11 @@ class BinanceEvents:
             pending.add(sid)
         else:
             pending.discard(sid)
-        return sid, converted
+        target_closed = (
+            role == "tp" and complete and not account.quantity
+            and oid == record.order_id and accepted == number(requested)
+        )
+        return sid, converted, target_closed
 
     def _funding(self, db, accounts, stamp, bills, delta):
         m = self.manager
@@ -294,6 +301,7 @@ class BinanceEvents:
         accounts = {sid: replace(a) for sid, a in m.accounts.items()}
         pending = m.pending.copy()
         owner = None
+        target_closed = False
         converted = ZERO
         with closing(connect(m.path)) as db, db:
             db.execute("BEGIN IMMEDIATE")
@@ -303,7 +311,7 @@ class BinanceEvents:
                 booked = self._order(db, accounts, pending, payload["o"])
                 if not booked:
                     return
-                owner, converted = booked
+                owner, converted, target_closed = booked
             elif bills is not None:
                 self._funding(db, accounts, stamp, bills, delta)
             revision = m._revision(db)
@@ -333,6 +341,8 @@ class BinanceEvents:
         elif owner:
             if not pending:
                 self.partial_deadline = None
+                if target_closed and self.queue.empty() and m.cancel_target_sibling(owner):
+                    return
             m._protect(owner)
 
     def drain(self, timeout=0):
@@ -395,4 +405,5 @@ class BinanceEvents:
             m._persist(db, accounts, real, available, stamp)
         m.accounts, m.real_equity, m.unallocated = accounts, real, available
         m.updated = datetime.now(UTC)
+        m._protect()
         self.next_check = time.monotonic() + 10

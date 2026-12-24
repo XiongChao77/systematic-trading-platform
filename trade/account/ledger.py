@@ -35,6 +35,9 @@ BEGIN
     UPDATE ledger_versions SET revision=revision+1 WHERE venue=NEW.venue AND account_id=NEW.account_id;
 END;
 CREATE INDEX IF NOT EXISTS archive_client ON archive(venue,account_id,symbol,client_order_id);
+CREATE TABLE IF NOT EXISTS binance_handoffs (
+    strategy_id TEXT PRIMARY KEY, source_account TEXT NOT NULL, target_account TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS account_migrations (
     strategy_id TEXT, cutover_ms INTEGER, source_venue TEXT, source_account TEXT,
     target_venue TEXT, target_account TEXT, balance TEXT, units TEXT,
@@ -169,6 +172,21 @@ def allocate_funding(accounts, symbol, amount, direction=None):
 
 def replay(db, key, accounts, start, end, owners):
     """Rebuild the ledger in exchange time, including late fills from overlapping queries."""
+    # Departed strategies still share historical funding with the remaining book.
+    # Replay their old positions privately, without writing their settled ledger.
+    departed = {}
+    for sid, symbol, started, initial, cut, balance in db.execute(
+        """SELECT m.strategy_id,l.symbol,l.started_ms,l.initial,m.cutover_ms,m.balance
+           FROM account_migrations m JOIN logical_accounts l USING(strategy_id)
+           WHERE m.source_venue=? AND m.source_account=? AND m.source_venue='binance'
+             AND m.cutover_ms>?""",
+        (*key, start),
+    ):
+        if sid in accounts or sid in departed:
+            raise ValueError(f"Overlapping account periods for {sid}")
+        departed[sid] = cut, number(balance)
+        capital = number(initial)
+        accounts[sid] = LogicalAccount(sid, symbol, started, capital, capital, capital)
     rows = db.execute(
         """
         SELECT created_ms,stream,record_id,symbol,order_id,strategy_id,payload
@@ -217,6 +235,8 @@ def replay(db, key, accounts, start, end, owners):
         else:
             direction = "long" if (data["side"] == "buy") == (data["effect"] == "open") else "short"
         account = accounts.get(owner)
+        if owner in departed and stamp >= departed[owner][0]:
+            raise ValueError(f"Fill after account handoff for {owner}")
         if not account or account.symbol != symbol or stamp < max(account.started_ms, cutovers.get(owner, 0)):
             raise ValueError(f"Unattributed fill {rid} on {key}")
         profit, wallet_fee, converted = account.fill(
@@ -245,12 +265,19 @@ def replay(db, key, accounts, start, end, owners):
             "SELECT reference,created_ms,amount,units FROM capital_transfers WHERE strategy_id=?",
             (account.strategy_id,),
         ):
+            if account.strategy_id in departed and stamp >= departed[account.strategy_id][0]:
+                continue
             account.net_transfers += number(amount)
             if stamp < cutovers.get(account.strategy_id, 0):
                 continue
             account.balance += number(amount)
             account.units += number(units)
             entries.append((account.strategy_id, "transfer", ref, stamp, "0", "0", "0", amount))
+    for sid, (_, settled) in departed.items():
+        previous = accounts.pop(sid)
+        if previous.quantity or previous.pending_fees or abs(previous.balance - settled) > TOLERANCE:
+            raise ValueError(f"Source history changed after handoff for {sid}")
+    entries = [entry for entry in entries if entry[0] not in departed]
     db.executemany(
         "DELETE FROM strategy_ledger WHERE strategy_id=? AND created_ms>=?",
         [(sid, cutovers.get(sid, 0)) for sid in accounts],

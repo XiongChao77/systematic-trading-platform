@@ -128,7 +128,7 @@ def prepare(db, sid, symbol, source, target, baseline):
     return item
 
 
-def apply(db, items, available):
+def apply(db, items, available, *, incremental=False):
     """Use one caller-owned transaction for the entire allocation and routing change."""
     if not db.in_transaction or not items or len({i.strategy_id for i in items}) != len(items):
         raise ValueError("A unique strategy batch and a write transaction are required")
@@ -138,7 +138,7 @@ def apply(db, items, available):
         return
     if any(i.migrated for i in items):
         raise ValueError("Partial migration found")
-    if db.execute("SELECT 1 FROM logical_accounts WHERE venue=? AND account_id=?", items[0].target).fetchone():
+    if not incremental and db.execute("SELECT 1 FROM logical_accounts WHERE venue=? AND account_id=?", items[0].target).fetchone():
         raise ValueError("Destination already has allocations")
     for item in items:
         sid = item.strategy_id
@@ -172,6 +172,8 @@ def apply(db, items, available):
                 item.through,
             ),
         )
+        if incremental:
+            continue
         day = datetime.fromtimestamp(item.through / 1000, timezone.utc).date() - timedelta(days=1)
         boundary = int(
             datetime.combine(day + timedelta(days=1), datetime.min.time(), timezone.utc).timestamp() * 1000

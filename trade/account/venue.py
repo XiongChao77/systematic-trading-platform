@@ -10,7 +10,7 @@ from trade.core.dashboard_base import (
     PositionSide,
     DashboardSnapshot,
 )
-from trade.core.protocol import AccountView, PositionDir, PositionView
+from trade.core.protocol import AccountView, ActionType, PositionDir, PositionView
 from trade.core.venue_base import VenueBase
 
 
@@ -22,10 +22,16 @@ class LogicalVenue(VenueBase, AccountDashboard):
         self.symbol = self.adapter.symbol
         self.account_id = manager.key[1]
         self.logger = self.adapter.logger
+        self.settled_account = None
 
     @property
     def account(self):
-        return self.manager.accounts[self.strategy_id]
+        account = self.manager.accounts.get(self.strategy_id)
+        if account is None:
+            if self.settled_account is None:
+                raise RuntimeError(f"Inactive strategy route for {self.strategy_id}")
+            return self.settled_account
+        return account
 
     def get_account_equity(self):
         return float(self.account.equity)
@@ -114,6 +120,18 @@ class LogicalVenue(VenueBase, AccountDashboard):
             stop_loss_pct,
             take_profit_pct,
         )
+
+    def execute_action(self, action):
+        if (
+            self.manager.key[0] == "binance"
+            and action.action == ActionType.CLOSE
+            and action.reason == "fixed_hold_expired"
+        ):
+            return self._execute_close(action, self.get_current_state(), self._close_expired, pass_quote=True)
+        return super().execute_action(action)
+
+    def _close_expired(self, size, execution_id, quote):
+        return self.manager.execute(self.strategy_id, "close", number(size), execution_id, expiry_quote=quote)
 
     def close_position(self, size=None, execution_id=None):
         return self.manager.execute(

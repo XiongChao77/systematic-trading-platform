@@ -8,6 +8,10 @@ class SubmissionRejected(RuntimeError):
     """The exchange explicitly rejected a request before any execution."""
 
 
+class PostOnlyRejected(SubmissionRejected):
+    """A passive order would have crossed the spread."""
+
+
 class CryptoExchangeVenue(VenueBase):
     def require_hedge_mode(self):
         if not self.hedge_mode:

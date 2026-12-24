@@ -143,14 +143,30 @@ Realized profit uses the owner's cost. The exchange uses the aggregate cost,
 so balances and realized profits can differ. Compare equity at common marks.
 Margin and liquidation remain shared on the exchange.
 
-The managed runner sends market entries and exits. Each stop or target is a
-separate quantity-limited conditional market order. Binance uses positionSide,
-Bitget uses holdSide and tradeSide, and Bybit uses positionIdx. Exchange
+The managed runner sends market entries and uses quantity-limited stops.
+Binance uses positionSide, Bitget uses holdSide and tradeSide, and Bybit uses positionIdx.
+Bitget and Bybit keep conditional market targets. Exchange
 events wake the account worker, with periodic REST polling as a backup.
 When a fill changes the logical quantity, the worker removes or resizes
 the remaining protection. Sibling cancellation is asynchronous. Two triggers
 can race during outages or rapid reversals because the exchange only sees
 the aggregate position. Verify these cases on a demo account before live use.
+
+### Binance shared account exits
+
+New take profits rest on the order book as post-only GTX limits. Long exit
+prices round up to the tick and short exit prices round down. A post-only
+rejection keeps the stop in place. The next protection check retries at the
+target or a more favorable passive quote. Existing conditional targets keep
+their original order type until filled, canceled or resized.
+
+At fixed holding expiry the runner removes the target and keeps the stop
+while it tries a post-only sell at the ask or buy at the bid for five seconds.
+After confirming the limit's terminal state and canceling the stop, it sends
+only the unfilled quantity to market. A missing quote or explicit rejection
+skips the wait. An uncertain response requires reconciliation before another
+exit. Recovery cancels any interrupted expiry limit and restores protection
+for the remaining position. Other explicit exits still use market orders.
 
 ### Binance shared account updates
 
@@ -161,19 +177,33 @@ three levels of reconciliation.
 1. Apply each trade by persisted client order ownership and deduplicate
    by venue, account, symbol and trade ID. Commit the fill, fee, logical
    PnL, order status and strategy balance together. A trigger alone cannot
-   close a position. After the final trade, update only the owner's exits.
+   close a position. When a fully filled target closes its strategy and
+   no other events or orders await processing, immediately cancel the
+   strategy's sole remaining stop. Confirm cancellation using only open
+   conditional orders for that symbol. An uncertain cancellation requires
+   history recovery. Other final fills check all protection on the symbol.
    Transfers adjust unallocated cash. Funding events request the corresponding
    income records for per-symbol allocation and durable transaction IDs.
 2. Every ten seconds, compare hedge quantities and expected USDT wallet cash
    with position and balance snapshots. Use exchange realized PnL for the
    wallet and strategy cost for logical PnL. Discard snapshots crossed by
    queued events. Retry a mismatch after allowing late trades to arrive.
+   Check resting targets and conditional stops on every configured symbol,
+   including symbols with no position.
 3. Recover from history at startup, on stream reconnection, on unexpected
    order changes, unresolved submissions or persistent discrepancies.
    Block new entries while the account stream is disconnected. An unsuccessful
    recovery blocks submissions until the account reconciles. Only history
    recovery advances the history cursor, so a restart can recover missed events
    even after newer strategy snapshots were saved.
+
+The ownership ledger retains the requested quantity. Protection checks
+use the exchange order quantity less cumulative fills. If a target's
+cumulative fills disagree with the ledger, recover the trades first.
+Cancel stale orders across the affected strategies before replacing any
+protection. Read open orders again after writes and allow one corrective
+pass. A persistent mismatch leaves the account unreconciled. Post-only
+rejections remain eligible for retry at the next check.
 
 ### Binance BNB fees and reserve
 
@@ -252,6 +282,44 @@ account equity into every strategy curve.
 The live overview sums strategy allocations. The detail view also shows
 exchange equity and unallocated funds. Portfolio statistics use realized
 logical cash movements. Strategy curves use marked equity per unit.
+
+## Moving Binance strategies as they become flat
+
+Use the same runner directory, strategy IDs and model settings. Keep both
+credential directories available. Set the following section on each selected
+strategy in the live configuration and restart the runner with that configuration.
+
+```json
+{
+  "binance": {
+    "path": "./binance/devquant0",
+    "migrate_from": "./binance/quant0"
+  }
+}
+```
+
+The explicit `migrate_from` field enables a one-way handoff. One wallet pair can
+be in progress per runner. Use distinct USD-M wallets. Two keys for the same
+wallet are unsafe because account identity is derived from the API key.
+Fund the destination futures wallet separately. No wallet transfer is submitted.
+The runner checks hedge mode and synchronizes configured leverage on both
+accounts. Include both paths in `bnb_reserve_paths` only if automatic BNB
+purchases are intended on both wallets. Provide extra funds for these purchases.
+
+The source continues to manage existing positions and protection orders.
+A flat strategy waits for settled orders, fee valuation, account reconciliation
+and sufficient destination funds. The runner checks at startup and during idle
+periods. Signals arriving before the handoff finishes can be skipped. There is
+no forced close or automatic retry of an earlier entry.
+
+The runner saves pending strategies in `binance_handoffs`. Each committed
+batch updates the active route, logical balance, units and migration history
+in one SQLite transaction. Restart with the same configuration to resume.
+Watch the `Binance handoff committed` log for the remaining count. After it
+reaches zero, remove `migrate_from` and any unused source reserve path on
+the next restart. Until then, keep the old credentials for history collection.
+Reusing a previous source wallet as the destination for the same strategy
+is unsupported.
 
 ## Moving independent Bitget strategies to a shared Binance account
 

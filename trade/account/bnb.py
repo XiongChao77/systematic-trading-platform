@@ -175,6 +175,7 @@ class BnbService(threading.Thread):
             with m.lock:
                 if (
                     m.stop.is_set()
+                    or not self.enabled
                     or not m.reconciled
                     or m.pending
                     or m.changed.is_set()

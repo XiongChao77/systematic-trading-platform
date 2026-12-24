@@ -40,7 +40,7 @@ def _resolve(db, key, symbol, client, order_id, quantity):
         raise ValueError(f"Executed quantity exceeds the recorded order size for {client}")
     complete = executed == quantity or (
         terminal is not None
-        and terminal[0] in ("filled", "canceled", "cancelled", "expired", "rejected", "failed")
+        and terminal[0] in ("filled", "canceled", "cancelled", "expired", "expired_in_match", "rejected", "failed")
         and executed == number(terminal[1])
     )
     return order_id, "done" if complete else "pending"

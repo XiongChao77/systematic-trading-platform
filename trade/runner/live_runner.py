@@ -15,6 +15,7 @@ owned by the report.
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 import hashlib
 import json
 import logging
@@ -80,6 +81,7 @@ from trade.notification.telegram_notify import TelegramNotify
 from trade.notification.execution_failure import ExecutionFailureNotifications
 from trade.venue.live.binance_data_feed import BinanceDataFeed
 from trade.core.venue_base import VenueBase
+from trade.account.handoff import BinanceHandoff, resolve_routes
 from trade.account.manager import CryptoAccountManager
 from trade.account.venue import LogicalVenue
 from trade.venue.live.crypto_exchange_venue import CryptoExchangeVenue
@@ -231,6 +233,8 @@ class LiveStrategySpec:
     venue_config: LiveVenueConfigBase = None
     capital_transfers: tuple[dict, ...] = ()
     bnb_reserve: bool = False
+    migrate_from: str | None = None
+    source_bnb_reserve: bool = False
 
     @property
     def display_name(self) -> str:
@@ -872,8 +876,17 @@ def load_live_runner_configuration(
             account_id = resolve_crypto_account_id(venue_config.venue, venue_config.path)
         elif venue_config.venue == "mt5":
             account_id = str(venue_config.login)
+        migrate_from = None
+        if venue_config.venue == "binance":
+            section = _venue_section(entry, "binance")
+            if "migrate_from" in section:
+                migrate_from = os.path.realpath(_resolve_path(config_path, section["migrate_from"]))
+                if resolve_crypto_account_id("binance", migrate_from) == account_id:
+                    raise ValueError(f"Identical Binance migration accounts for {strategy_id}")
         strategy_entries.append(
             LiveStrategySpec(
+                migrate_from=migrate_from,
+                source_bnb_reserve=migrate_from in reserve_paths,
                 strategy_id=strategy_id,
                 account_id=account_id,
                 capital_transfers=tuple(entry.get("capital_transfers", ())),
@@ -894,7 +907,9 @@ def load_live_runner_configuration(
     if not strategy_entries:
         raise ValueError("Live configuration contains no run_live strategies")
 
-    if reserve_paths - {s.venue_config.path for s in strategy_entries if s.bnb_reserve}:
+    if reserve_paths - {s.venue_config.path for s in strategy_entries if s.bnb_reserve} - {
+        s.migrate_from for s in strategy_entries if s.source_bnb_reserve
+    }:
         raise ValueError("Unmatched Binance reserve directory")
     for report_path, specs in strategies_by_report.items():
         load_params_from_report(specs, report_path)
@@ -1052,6 +1067,9 @@ class LiveRunner:
         self._events: queue.Queue[RunnerEvent | None] = queue.Queue()
         self._calculation_lock = threading.RLock()
         self._crypto_accounts = []
+        self._handoff = None
+        self._handoff_thread = None
+        self._extra_adapters = []
         self._account_execution = AccountExecution(self.logger)
         self._failure_notifications = ExecutionFailureNotifications(self.runner_id, self.logger)
         self.data_check_timer = None
@@ -1091,6 +1109,13 @@ class LiveRunner:
                     None,
                 )
                 if callable(register):
+                    if self._handoff and pipeline.spec.strategy_id in self._handoff.standby:
+                        # Late execution events retain the route on which they originated.
+                        destination = self._handoff.standby[pipeline.spec.strategy_id]
+                        destination.venue.set_execution_event_callback(
+                            lambda event, current=destination: self._record_execution_event(current, event)
+                        )
+                        pipeline = replace(pipeline)
                     register(
                         lambda event, current=pipeline: self._record_execution_event(
                             current,
@@ -1388,6 +1413,9 @@ class LiveRunner:
 
     def _build(self, specs: list[LiveStrategySpec]) -> None:
         validate_strategy_ids([{"strategy_id": spec.strategy_id} for spec in specs])
+        targets = {}
+        if self.output_dir:
+            specs, targets = resolve_routes(self.output_dir, specs)
         grouped_pipelines: list[tuple[common.MarketDataSourceConfig, list[StrategyPipeline]]] = []
 
         for spec in specs:
@@ -1491,20 +1519,40 @@ class LiveRunner:
             raise ValueError("LiveRunner requires at least one run_live strategy")
 
         crypto = {}
+        standby = {}
         for pipeline in self.strategy_pipelines:
             if isinstance(pipeline.venue, CryptoExchangeVenue):
                 spec = pipeline.spec
                 crypto.setdefault((spec.venue_config.venue, spec.account_id), []).append(pipeline)
+                if spec.strategy_id in targets:
+                    target = targets[spec.strategy_id]
+                    adapter = self._venue_factory(target, pipeline.venue.logger)
+                    self._extra_adapters.append(adapter)
+                    if adapter.get_execution_account_id() != target.account_id or adapter.symbol != pipeline.venue.symbol:
+                        raise ValueError(f"Binance destination changed for {spec.strategy_id}")
+                    destination = replace(pipeline, spec=target, venue=adapter)
+                    standby[spec.strategy_id] = destination
+                    crypto.setdefault(("binance", target.account_id), []).append(destination)
+        managers = {}
         for pipelines in crypto.values():
             if not self.output_dir:
                 raise ValueError("Live crypto accounts require a persistent runner directory")
             manager = CryptoAccountManager(self.output_dir, pipelines)
             self._crypto_accounts.append(manager)
-            manager.initialize()
+            managers[manager.key] = manager
+            waiting = {p.spec.strategy_id for p in pipelines if standby.get(p.spec.strategy_id) is p}
+            manager.initialize(standby=waiting)
             for pipeline in pipelines:
                 pipeline.venue = LogicalVenue(manager, pipeline.spec.strategy_id)
+                if pipeline.spec.strategy_id in waiting:
+                    continue
                 pipeline.strategy = self._create_strategy(pipeline.spec, pipeline.venue)
                 pipeline.strategy.logger = pipeline.venue.logger
+
+        if standby:
+            first = next(iter(standby.values()))
+            source = next(p.venue.manager for p in self.strategy_pipelines if p.spec.strategy_id in standby)
+            self._handoff = BinanceHandoff(source, managers["binance", first.spec.account_id], standby)
 
         for market_config, pipelines in grouped_pipelines:
             required_bars = max(pipeline.required_bars for pipeline in pipelines)
@@ -1741,6 +1789,11 @@ class LiveRunner:
                 self._daily_history.register(self.strategy_pipelines)
 
         self._sync_startup_leverage(self._crypto_accounts)
+        if self._handoff:
+            if self._daily_history:
+                target = self._handoff.target
+                self._daily_history.managers[target.key] = target
+            self._handoff.advance()
 
         ctrader_venues = {}
         for pipeline in self.strategy_pipelines:
@@ -1760,6 +1813,9 @@ class LiveRunner:
             if manager.bnb:
                 manager.bnb.start()
         self._initialized = True
+        if self._handoff and self._handoff.standby:
+            self._handoff_thread = threading.Thread(target=self._advance_handoff, name="binance-handoff", daemon=True)
+            self._handoff_thread.start()
         if ctrader_venues:
             self._market_schedule_thread = threading.Thread(
                 target=self._maintain_ctrader_schedules, args=(list(ctrader_venues.values()),),
@@ -2008,6 +2064,28 @@ class LiveRunner:
         """Wait for submitted strategy tasks without changing their order."""
         self._account_execution.wait()
 
+    @contextmanager
+    def _handoff_window(self):
+        # Never wait for inference while holding the two account locks.
+        acquired = self._calculation_lock.acquire(blocking=False)
+        try:
+            yield acquired and self._trading_is_idle()
+        finally:
+            if acquired:
+                self._calculation_lock.release()
+
+    def _advance_handoff(self):
+        while self._handoff.standby and not self._stop_requested.wait(5):
+            if not self._trading_is_idle():
+                continue
+            try:
+                self._handoff.advance(self._handoff_window)
+                if self._handoff.target.unallocated <= 0:
+                    self._stop_requested.wait(25)
+            except Exception:
+                self.logger.exception("Binance handoff deferred until the next reconciliation")
+                self._stop_requested.wait(25)
+
     def _trading_is_idle(self) -> bool:
         if self._closed or not self._events.empty() or not self._calculation_lock.acquire(blocking=False):
             return False
@@ -2119,6 +2197,12 @@ class LiveRunner:
                 position = timing.call("position", pipeline.venue.get_current_state)
                 equity = timing.call("equity", pipeline.venue.get_account_equity)
                 account = AccountView(equity=float(equity))
+            if (
+                isinstance(pipeline.venue, LogicalVenue) and position.dir == PositionDir.FLAT
+                and pipeline.spec.strategy_id in pipeline.venue.manager.draining
+            ):
+                self.logger.info("Waiting for Binance handoff | strategy_id=%s", pipeline.spec.strategy_id)
+                return None
             observation = Observation(
                 market=market,
                 position=position,
@@ -2533,6 +2617,9 @@ class LiveRunner:
         if self._closed:
             return
         self._closed = True
+        if getattr(self, "_handoff_thread", None):
+            self._stop_requested.set()
+            self._handoff_thread.join()
         market_schedule_thread = getattr(self, "_market_schedule_thread", None)
         if market_schedule_thread is not None:
             self._market_schedule_stop.set()
@@ -2580,8 +2667,12 @@ class LiveRunner:
         for manager in getattr(self, "_crypto_accounts", ()):
             manager.close()
         closed = set()
-        for pipeline in self.strategy_pipelines:
-            venue = pipeline.venue
+        venues = [p.venue for p in self.strategy_pipelines] + getattr(self, "_extra_adapters", [])
+        for manager in getattr(self, "_crypto_accounts", ()):
+            venues.extend(manager.venues.values())
+        for venue in venues:
+            if isinstance(venue, LogicalVenue):
+                venue = venue.adapter
             if id(venue) in closed:
                 continue
             closed.add(id(venue))
@@ -2591,8 +2682,7 @@ class LiveRunner:
                     shutdown()
                 except Exception:
                     self.logger.exception(
-                        "Venue shutdown failed: %s",
-                        pipeline.spec.strategy_id,
+                        "Venue shutdown failed: %s", type(venue).__name__,
                     )
 
         for connection_key, connection in getattr(

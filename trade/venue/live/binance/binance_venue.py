@@ -15,8 +15,9 @@ import re
 import threading
 import time
 import uuid
+from dataclasses import dataclass
 from datetime import datetime, timezone
-from decimal import Decimal, ROUND_DOWN
+from decimal import Decimal, ROUND_DOWN, ROUND_UP
 from typing import Any, Iterable
 from urllib.parse import urlencode
 
@@ -39,12 +40,26 @@ from trade.core.execution import (
     ExecutionOrder,
 )
 from trade.core.protocol import OrderType, PositionDir, PositionView
-from trade.venue.live.crypto_exchange_venue import CryptoExchangeVenue, SubmissionRejected
+from trade.venue.live.crypto_exchange_venue import CryptoExchangeVenue, PostOnlyRejected, SubmissionRejected
 from trade.monitoring.request_budget import binance_dashboard_budget
+
+
+@dataclass(frozen=True)
+class OpenOrder:
+    order_id: str
+    quantity: Decimal
+    executed: Decimal
+    status: str
+    position_side: str
+    conditional: bool
 
 
 class BinanceVenue(CryptoExchangeVenue, AccountDashboard):
     """Binance USD-M futures venue with fail-closed bracket creation."""
+
+    EXPIRY_LIMIT_WAIT_SECONDS = 5.0
+    ORDER_ACTIONS = ("open", "close", "sl", "tp", "mtp", "expiry")
+    EXIT_REASONS = {"sl": "stop_loss", "tp": "take_profit", "mtp": "take_profit", "expiry": "fixed_hold_expired"}
 
     BASE_URL = "https://fapi.binance.com"
     API_KEY_FILES = KEY_FILES_BY_VENUE["binance"]
@@ -183,6 +198,8 @@ class BinanceVenue(CryptoExchangeVenue, AccountDashboard):
                     error = SubmissionRejected if response.status_code == 400 and body.get("code") not in (
                         -1006, -1007, -4116,
                     ) else RuntimeError
+                    if body.get("code") == -5022:
+                        error = PostOnlyRejected
                     raise error(
                         f"Binance request failed for {path}: HTTP {response.status_code}, "
                         f"code={body.get('code')}, message={body.get('msg')}"
@@ -279,7 +296,7 @@ class BinanceVenue(CryptoExchangeVenue, AccountDashboard):
     def _owns_client_order_id(self, client_order_id: str) -> bool:
         return any(
             client_order_id.startswith(self._client_order_prefix(action))
-            for action in ("open", "close", "sl", "tp")
+            for action in self.ORDER_ACTIONS
         )
 
     def get_execution_account_id(self) -> str:
@@ -663,7 +680,7 @@ class BinanceVenue(CryptoExchangeVenue, AccountDashboard):
         action = next(
             (
                 candidate
-                for candidate in ("open", "close", "sl", "tp")
+                for candidate in self.ORDER_ACTIONS
                 if client_order_id.startswith(self._client_order_prefix(candidate))
             ),
             "",
@@ -720,7 +737,7 @@ class BinanceVenue(CryptoExchangeVenue, AccountDashboard):
                 order_id=order_id,
                 client_order_id=client_order_id,
                 submitted_quantity=float(order.get("q", 0.0) or 0.0),
-                reason={"sl": "stop_loss", "tp": "take_profit"}.get(
+                reason=self.EXIT_REASONS.get(
                     action,
                     "",
                 ),
@@ -781,7 +798,7 @@ class BinanceVenue(CryptoExchangeVenue, AccountDashboard):
                 continue
             action = next(
                 candidate
-                for candidate in ("open", "close", "sl", "tp")
+                for candidate in self.ORDER_ACTIONS
                 if client_order_id.startswith(self._client_order_prefix(candidate))
             )
             trade_time_ms = int(trade.get("time", 0) or 0)
@@ -822,10 +839,7 @@ class BinanceVenue(CryptoExchangeVenue, AccountDashboard):
                     submitted_quantity=float(
                         order.get("origQty") or trade.get("qty") or 0.0
                     ),
-                    reason={
-                        "sl": "stop_loss",
-                        "tp": "take_profit",
-                    }.get(action, "offline_reconciliation"),
+                    reason=self.EXIT_REASONS.get(action, "offline_reconciliation"),
                     fill=fill,
                 )
             )
@@ -1368,6 +1382,11 @@ class BinanceVenue(CryptoExchangeVenue, AccountDashboard):
         return float(ticker["bidPrice"]), float(ticker["askPrice"])
 
     def _execution_fills(self, result, *, is_buy: bool) -> tuple[ExecutionFill, ...]:
+        if isinstance(result, tuple):
+            return tuple(
+                item for leg in result
+                for item in self._execution_fills(leg, is_buy=is_buy)
+            )
         if not isinstance(result, dict):
             return ()
         order_id = result.get("orderId")
@@ -1438,6 +1457,11 @@ class BinanceVenue(CryptoExchangeVenue, AccountDashboard):
         submitted_quantity: float,
         is_buy: bool,
     ) -> tuple[ExecutionOrder, ...]:
+        if isinstance(result, tuple):
+            return tuple(
+                item for leg in result
+                for item in self._execution_orders(leg, submitted_quantity=submitted_quantity, is_buy=is_buy)
+            )
         if not isinstance(result, dict):
             return ()
         order_id = str(result.get("orderId", "") or "")
@@ -1719,11 +1743,28 @@ class BinanceVenue(CryptoExchangeVenue, AccountDashboard):
         self.session.close()
 
     def managed_orders(self):
-        regular = self._request("GET", "/fapi/v1/openOrders", {"symbol": self.symbol}, signed=True)
+        return {cid: order.order_id for cid, order in self.managed_order_snapshot().items()}
+
+    def managed_order_snapshot(self, *, conditional_only=False) -> dict[str, OpenOrder]:
+        regular = [] if conditional_only else self._request(
+            "GET", "/fapi/v1/openOrders", {"symbol": self.symbol}, signed=True
+        )
         plans = self._request("GET", "/fapi/v1/openAlgoOrders", {"symbol": self.symbol}, signed=True)
-        return {r["clientOrderId"]: str(r["orderId"]) for r in regular} | {
-            r["clientAlgoId"]: str(r["algoId"]) for r in plans
-        }
+        orders = {}
+        for conditional, rows in ((False, regular), (True, plans)):
+            for row in rows:
+                cid = row["clientAlgoId" if conditional else "clientOrderId"]
+                if cid in orders:
+                    raise ValueError(f"Duplicate Binance client order ID: {cid}")
+                orders[cid] = OpenOrder(
+                    str(row["algoId" if conditional else "orderId"]),
+                    Decimal(str(row["quantity" if conditional else "origQty"])),
+                    Decimal(0) if conditional else Decimal(str(row["executedQty"])),
+                    row["algoStatus" if conditional else "status"],
+                    row["positionSide"].lower(),
+                    conditional,
+                )
+        return orders
 
     def managed_submit(self, role, direction, quantity, client_id, trigger):
         buy = (role == "open") == (direction == "long")
@@ -1733,12 +1774,26 @@ class BinanceVenue(CryptoExchangeVenue, AccountDashboard):
             side="BUY" if buy else "SELL",
             quantity=format(quantity, "f"),
         )
-        if trigger is not None:
+        if role in ("tp", "expiry"):
+            # Round away from the spread. GTX prevents immediate taker execution.
+            rounding = ROUND_DOWN if buy else ROUND_UP
+            price = (trigger / self.price_tick).to_integral_value(rounding=rounding) * self.price_tick
+            if price <= 0:
+                raise ValueError("Invalid Binance maker price")
+            params.update(
+                type="LIMIT", timeInForce="GTX", price=self._decimal_string(price),
+                newClientOrderId=client_id, newOrderRespType="RESULT",
+            )
+            result = self._request("POST", "/fapi/v1/order", params, signed=True)
+            if result.get("status") in ("EXPIRED", "REJECTED") and Decimal(result["executedQty"]) == 0:
+                raise PostOnlyRejected(f"Binance rejected passive order {client_id}")
+            return str(result["orderId"]), result
+        if role == "sl":
             params.update(
                 algoType="CONDITIONAL",
                 clientAlgoId=client_id,
                 workingType="MARK_PRICE",
-                type="STOP_MARKET" if role == "sl" else "TAKE_PROFIT_MARKET",
+                type="STOP_MARKET",
                 triggerPrice=self._trigger_price(float(trigger)),
             )
             result = self._request("POST", "/fapi/v1/algoOrder", params, signed=True)
@@ -1749,8 +1804,40 @@ class BinanceVenue(CryptoExchangeVenue, AccountDashboard):
         result["_trace_submitted_quantity"] = float(quantity)
         return str(result["orderId"]), result
 
+    def finish_expiry(self, result):
+        """Wait for a passive fill, then establish a terminal quantity before fallback."""
+        params = {"symbol": self.symbol, "orderId": result["orderId"]}
+        client_id = result["clientOrderId"]
+        deadline = time.monotonic() + self.EXPIRY_LIMIT_WAIT_SECONDS
+        while result["status"] in ("NEW", "PARTIALLY_FILLED"):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                try:
+                    result = self._request("DELETE", "/fapi/v1/order", params, signed=True)
+                except SubmissionRejected:
+                    # The last fill may have won the race with cancellation.
+                    result = self._request("GET", "/fapi/v1/order", params, signed=True)
+                break
+            time.sleep(min(0.5, remaining))
+            result = self._request("GET", "/fapi/v1/order", params, signed=True)
+        if (
+            result["orderId"] != params["orderId"]
+            or result["clientOrderId"] != client_id
+            or result["status"] not in ("FILLED", "CANCELED", "EXPIRED", "EXPIRED_IN_MATCH", "REJECTED")
+        ):
+            raise RuntimeError("Unconfirmed Binance expiry order")
+        return result
+
     def managed_cancel(self, client_id, order_id):
+        if client_id.startswith((self._client_order_prefix("mtp"), self._client_order_prefix("expiry"))):
+            result = self._request(
+                "DELETE", "/fapi/v1/order", {"symbol": self.symbol, "orderId": order_id}, signed=True
+            )
+            if result["status"] != "CANCELED" or result["clientOrderId"] != client_id:
+                raise RuntimeError("Unconfirmed Binance limit cancellation")
+            return Decimal(result["executedQty"])
         self._request("DELETE", "/fapi/v1/algoOrder", {"algoId": order_id}, signed=True)
 
     def managed_client_id(self, role, execution_id):
-        return self._new_client_order_id(role, execution_id)
+        # Distinguish resting limits from live conditional targets during a rolling restart.
+        return self._new_client_order_id("mtp" if role == "tp" else role, execution_id)

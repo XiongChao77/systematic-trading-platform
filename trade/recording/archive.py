@@ -52,21 +52,25 @@ def configured_accounts(config_path):
         if "account_id" in entry:
             raise ValueError("Remove account_id from the live configuration")
         settings = next(value for key, value in entry.items() if key.casefold() == venue)
-        directory = (root / settings["path"]).resolve()
-        account = resolve_crypto_account_id(venue, directory)
-        source = accounts.setdefault((venue, account), Source(venue, account, directory))
-        if source.directory != directory:
-            raise ValueError(f"Conflicting credential paths for {venue} account {account}")
-        if getattr(CLIENTS[venue], "requires_symbols", False):
-            report = (root / entry["config_path"]).resolve()
-            if report not in reports:
-                reports[report] = {}
-                with report.open(encoding="utf-8") as handle:
-                    for line in handle:
-                        if line.strip():
-                            params = json.loads(line)["params"]
-                            reports[report][params["hash"]] = params["common"]["symbol"]
-            source.symbols.add(reports[report][entry["hash"]].upper())
+        paths = [settings["path"]]
+        if venue == "binance" and "migrate_from" in settings:
+            paths.append(settings["migrate_from"])
+        for path in paths:
+            directory = (root / path).resolve()
+            account = resolve_crypto_account_id(venue, directory)
+            source = accounts.setdefault((venue, account), Source(venue, account, directory))
+            if source.directory != directory:
+                raise ValueError(f"Conflicting credential paths for {venue} account {account}")
+            if getattr(CLIENTS[venue], "requires_symbols", False):
+                report = (root / entry["config_path"]).resolve()
+                if report not in reports:
+                    reports[report] = {}
+                    with report.open(encoding="utf-8") as handle:
+                        for line in handle:
+                            if line.strip():
+                                params = json.loads(line)["params"]
+                                reports[report][params["hash"]] = params["common"]["symbol"]
+                source.symbols.add(reports[report][entry["hash"]].upper())
     return list(accounts.values())
 
 
@@ -85,6 +89,8 @@ def save_rows(db, source, records):
 
 def sync_stream(db, client, source, stream, now, overlap_days):
     key = (source.venue, source.account, stream)
+    # Binance allAlgoOrders filters by update time, including orders created before the window.
+    use_update_time = source.venue == "binance" and stream == "conditional_orders"
     checkpoint = db.execute(
         "SELECT through_ms FROM checkpoints WHERE venue=? AND account_id=? AND stream=?", key,
     ).fetchone()
@@ -95,8 +101,10 @@ def sync_stream(db, client, source, stream, now, overlap_days):
     while left <= now:
         right = min(now, left + 6 * DAY_MS - 1)
         records = list(client.records(stream, left, right))
-        if any(r.stream != stream or not left <= r.created_ms <= right for r in records):
-            raise ValueError(f"Unexpected {stream} record outside the requested window")
+        for record in records:
+            timestamp = record.updated_ms if use_update_time else record.created_ms
+            if record.stream != stream or timestamp is None or not left <= timestamp <= right:
+                raise ValueError(f"Unexpected {stream} record outside the requested window")
         with db:
             save_rows(db, source, records)
             if covered is not None and left == floor and covered + 1 < floor:

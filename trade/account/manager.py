@@ -25,7 +25,7 @@ from trade.account.ledger import (
     transfer,
     value_accounts,
 )
-from trade.venue.live.crypto_exchange_venue import SubmissionRejected
+from trade.venue.live.crypto_exchange_venue import PostOnlyRejected, SubmissionRejected
 from trade.runner.initial_state import read_initial_state
 from trade.recording.archive import Source, save_rows
 from trade.recording.history import connect, initialize_history, import_traces, assign_records
@@ -76,10 +76,12 @@ class CryptoAccountManager:
         self.revision = None
         self.through = 0
         self.pending = set()
+        self.retry_targets = set()
         self.prices = {}
         self.updated = None
         self.reconciled = False
         self.baselines = {}
+        self.draining = set()
         self.legacy = set()
         self.new = set()
 
@@ -98,7 +100,7 @@ class CryptoAccountManager:
                 raise ValueError(f"Conflicting leverage for {self.key} {symbol}: {previous} vs {target} ({sid})")
         return [(self.adapters[symbol], target) for symbol, target in targets.items()]
 
-    def initialize(self):
+    def initialize(self, *, standby=frozenset()):
         for adapter in self.adapters.values():
             adapter.require_hedge_mode()
         path = self.directory / "initial.json"
@@ -114,9 +116,11 @@ class CryptoAccountManager:
                 "SELECT strategy_id,venue,account_id,symbol,started_ms,initial,through_ms FROM logical_accounts"
             ):
                 if (venue, account) != self.key:
-                    if sid in self.pipelines:
+                    if sid in self.pipelines and sid not in standby:
                         raise ValueError(f"Unsettled account binding for {sid}")
                     continue
+                if sid in standby:
+                    raise ValueError(f"Standby strategy already allocated for {sid}")
                 previous.add(sid)
                 if sid in initial and number(initial[sid]["initial_balance"]) != number(capital):
                     raise ValueError(f"Conflicting original balance for {sid}")
@@ -125,7 +129,7 @@ class CryptoAccountManager:
                 if sid in self.venues and self.venues[sid].symbol != symbol:
                     raise ValueError(f"Changed symbol for {sid}")
             for sid, pipeline in self.pipelines.items():
-                if sid in previous:
+                if sid in previous or sid in standby:
                     continue
                 route = db.execute(
                     "SELECT venue,account_id FROM configured_accounts WHERE strategy_id=? AND until_ms IS NULL",
@@ -174,9 +178,19 @@ class CryptoAccountManager:
                     self.key,
                 )
             )
-        self.start = min(cutovers.get(sid, row[1]) for sid, row in self.baselines.items())
+            # Start early enough to reconstruct shared funding before a partial exit.
+            departed = db.execute(
+                """SELECT m.strategy_id,l.started_ms FROM account_migrations m
+                   JOIN logical_accounts l USING(strategy_id)
+                   WHERE m.source_venue=? AND m.source_account=? AND m.source_venue='binance'""", self.key
+            ).fetchall()
+        starts = {sid: row[1] for sid, row in self.baselines.items()}
+        starts.update(departed)
+        self.start = min((cutovers.get(sid, since) for sid, since in starts.items()), default=stamp)
         self.refresh(startup=True)
         for sid, pipeline in self.pipelines.items():
+            if sid in standby:
+                continue
             account = self.accounts[sid]
             pipeline.initial_balance = float(account.initial)
             pipeline.start_time = datetime.fromtimestamp(account.started_ms / 1000, timezone.utc).isoformat()
@@ -251,16 +265,40 @@ class CryptoAccountManager:
                 raise
             self.reconciled = True
 
-    def _refresh(self, startup):
-        active = {
-            (symbol, cid): oid
-            for symbol, venue in self.adapters.items()
-            for cid, oid in venue.managed_orders().items()
+    def _order_snapshot(self, symbols):
+        return {
+            (symbol, cid): order
+            for symbol in symbols
+            for cid, order in self.adapters[symbol].managed_order_snapshot().items()
         }
+
+    def _refresh(self, startup):
+        snapshot = self._order_snapshot(self.adapters) if self.key[0] == "binance" else None
+        if snapshot is not None:
+            active = {key: order.order_id for key, order in snapshot.items()}
+        else:
+            active = {
+                (symbol, cid): oid
+                for symbol, venue in self.adapters.items()
+                for cid, oid in venue.managed_orders().items()
+            }
+        # An interrupted expiry attempt must not keep resting across recovery.
+        # The account lock excludes a live submitter while we reconcile.
+        if active and self.key[0] == "binance":
+            with closing(connect(self.path)) as db:
+                interrupted = db.execute(
+                    """SELECT strategy_id,symbol,client_id FROM order_ownership
+                       WHERE venue=? AND account_id=? AND role='expiry' AND status='pending'""", self.key
+                ).fetchall()
+            for sid, symbol, cid in interrupted:
+                if (symbol, cid) in active:
+                    self.venues[sid].managed_cancel(cid, active.pop((symbol, cid)))
         end = now_ms()
         records = self._collect(end, startup, active)
         positions = self.client.snapshot("positions").payload["records"]
-        wallet = self.client.snapshot("equity").payload["records"][0]["balance"]
+        equity = self.client.snapshot("equity").payload["records"][0]
+        wallet = equity["balance"]
+        self.available_margin = number(equity.get("available") or 0)
         accounts = {
             sid: LogicalAccount(sid, symbol, started, initial, initial, initial)
             for sid, (symbol, started, initial) in self.baselines.items()
@@ -297,6 +335,8 @@ class CryptoAccountManager:
             real = value_accounts(accounts, positions, wallet)
             if startup:
                 for sid, pipeline in self.pipelines.items():
+                    if sid not in accounts:
+                        continue
                     if sid in self.new and pipeline.spec.capital_transfers:
                         raise ValueError("Set initial_equity for new strategies before applying transfers")
                     for item in pipeline.spec.capital_transfers:
@@ -319,7 +359,7 @@ class CryptoAccountManager:
         self.pending = pending
         if self.bnb and any(a.pending_fees for a in accounts.values()):
             self.bnb.wake.set()
-        self._protect()
+        self._protect(snapshot=snapshot)
 
     def _revision(self, db):
         return db.execute(
@@ -375,6 +415,8 @@ class CryptoAccountManager:
             db.execute("INSERT OR IGNORE INTO utc_daily_equity VALUES (?,?,?,?,?)", (sid, day, *self.key, payload))
 
     def submit(self, sid, role, side, quantity, execution_id, trigger=None, stop=None, target=None):
+        if sid not in self.accounts or (role == "open" and sid in self.draining):
+            raise RuntimeError(f"Inactive order route for {sid}")
         venue = self.venues[sid]
         cid = venue.managed_client_id(role, execution_id)
         with closing(connect(self.path)) as db, db:
@@ -395,6 +437,7 @@ class CryptoAccountManager:
                     str(target or 0),
                 ),
             )
+        protective = role in ("sl", "tp")
         was_pending = sid in self.pending
         self.pending.add(sid)
         try:
@@ -416,9 +459,9 @@ class CryptoAccountManager:
             db.execute(
                 """UPDATE order_ownership SET order_id=?,status=? WHERE venue=? AND
                        account_id=? AND client_id=?""",
-                (oid, "active" if trigger else "pending", *self.key, cid),
+                (oid, "active" if protective else "pending", *self.key, cid),
             )
-        if trigger and not was_pending:
+        if protective and not was_pending:
             self.pending.discard(sid)
         if self.events:
             self.logger.info(
@@ -432,11 +475,37 @@ class CryptoAccountManager:
         with closing(connect(self.path)) as db:
             return db.execute(
                 """SELECT client_id,order_id,role,quantity,trigger_price
-                FROM order_ownership WHERE strategy_id=? AND status='active'""",
-                (sid,),
+                FROM order_ownership WHERE venue=? AND account_id=? AND strategy_id=?
+                AND status='active' ORDER BY role='sl'""",
+                (*self.key, sid),
             ).fetchall()
 
-    def cancel(self, sid, cid, oid):
+    def _booked_quantity(self, sid, oid):
+        with closing(connect(self.path)) as db:
+            rows = db.execute(
+                """SELECT json_extract(payload, '$.quantity') FROM archive
+                   WHERE venue=? AND account_id=? AND symbol=? AND stream='fills' AND order_id=?""",
+                (*self.key, self.venues[sid].symbol, oid),
+            )
+            return sum((number(q) for q, in rows), ZERO)
+
+    def cancel_target_sibling(self, sid):
+        """Cancel the sole remaining stop after a confirmed full target exit."""
+        active = self._active(sid)
+        if len(active) != 1:
+            return False
+        cid, oid, role, *_ = active[0]
+        if role != "sl" or not oid:
+            return False
+        try:
+            self.cancel(sid, cid, oid, conditional_only=True)
+        except Exception as exc:
+            raise RecoveryRequired(f"Uncertain stop cancellation after target fill for {sid}") from exc
+        self.prices[sid] = {}
+        self.retry_targets.discard(sid)
+        return True
+
+    def cancel(self, sid, cid, oid, *, conditional_only=False):
         venue = self.venues[sid]
         started = time.monotonic()
         if self.events:
@@ -447,11 +516,22 @@ class CryptoAccountManager:
         acknowledged = None
         confirmed = False
         try:
-            venue.managed_cancel(cid, oid)
+            executed = venue.managed_cancel(cid, oid)
+            if executed is not None and executed != self._booked_quantity(sid, oid):
+                raise RuntimeError(f"New fills during cancellation of {cid}")
             acknowledged = time.monotonic()
-            if cid in venue.managed_orders():
+            if conditional_only:
+                stops = venue.managed_order_snapshot(conditional_only=True)
+                still_open = cid in stops or any(order.order_id == oid for order in stops.values())
+            else:
+                still_open = cid in venue.managed_orders()
+            if still_open:
                 raise RuntimeError(f"Cancellation not confirmed for {cid}")
             confirmed = True
+        except Exception:
+            self.reconciled = False
+            self.changed.set()
+            raise
         finally:
             if self.events:
                 log = self.logger.info if confirmed else self.logger.warning
@@ -469,10 +549,44 @@ class CryptoAccountManager:
                 (*self.key, cid),
             )
 
-    def _protect(self, owner=None):
-        """Resize only the remaining logical quantity, including after partial exits."""
+    def _protect(self, owner=None, *, snapshot=None):
+        """Release stale reservations across the symbol before replacing protection."""
+        if self.key[0] != "binance":
+            self._repair_protection(owner, None)
+            return
+        symbols = [self.venues[owner].symbol] if owner else self.adapters
+        try:
+            # Re-read after writes. Allow one corrective pass if a replacement
+            # was clipped, then fail closed without another submission.
+            for attempt in range(3):
+                if snapshot is None:
+                    snapshot = self._order_snapshot(symbols)
+                if not self._repair_protection(owner, snapshot, attempt):
+                    return
+                snapshot = None
+        except Exception:
+            self.reconciled = False
+            raise
+
+    def _remaining_protection(self, account, cid, oid, role, snapshot):
+        order = snapshot.get((account.symbol, cid))
+        if not order or order.order_id != oid or (role == "sl" and not order.conditional):
+            raise RecoveryRequired(f"Protection identity changed for {cid}")
+        if order.status not in ("NEW", "PARTIALLY_FILLED") or (
+            account.quantity and order.position_side != account.direction
+        ):
+            raise RecoveryRequired(f"Protection state changed for {cid}")
+        if not order.conditional and order.executed != self._booked_quantity(account.strategy_id, oid):
+            raise RecoveryRequired(f"Unreconciled protection fills for {cid}")
+        return order.quantity - order.executed
+
+    def _repair_protection(self, owner, snapshot, attempt=0):
+        cancellations = []
+        brackets = []
         for sid, account in self.accounts.items():
-            if sid not in self.venues or (owner and sid != owner):
+            if sid not in self.venues:
+                continue
+            if owner and sid != owner and (snapshot is None or account.symbol != self.venues[owner].symbol):
                 continue
             if sid in self.pending:
                 with closing(connect(self.path)) as db:
@@ -486,11 +600,23 @@ class CryptoAccountManager:
             prices = {}
             self.prices[sid] = prices
             for cid, oid, role, quantity, trigger in self._active(sid):
-                if number(quantity) != abs(account.quantity):
-                    self.cancel(sid, cid, oid)
+                remaining = (
+                    self._remaining_protection(account, cid, oid, role, snapshot)
+                    if snapshot is not None else number(quantity)
+                )
+                if not account.quantity or remaining != abs(account.quantity) or role in prices:
+                    self.logger.info(
+                        "Protection mismatch | strategy_id=%s role=%s order_id=%s remaining=%s required=%s",
+                        sid, role, oid, remaining, abs(account.quantity),
+                    )
+                    if snapshot is None:
+                        self.cancel(sid, cid, oid)
+                    else:
+                        cancellations.append((sid, cid, oid))
                 else:
                     prices[role] = number(trigger)
             if not account.quantity:
+                self.retry_targets.discard(sid)
                 continue
             with closing(connect(self.path)) as db:
                 entry = db.execute(
@@ -499,24 +625,83 @@ class CryptoAccountManager:
                     (sid,),
                 ).fetchone()
             if entry:
-                self._bracket(sid, account.direction, abs(account.quantity), account.cost, *entry, prices)
+                if snapshot is None:
+                    self._bracket(sid, account.direction, abs(account.quantity), account.cost, *entry, prices)
+                    continue
+                stop, target = entry
+                if attempt and sid in self.retry_targets:
+                    # A rejected post-only order is retried on the next check.
+                    target = None
+                if (number(stop or 0) and "sl" not in prices) or (number(target or 0) and "tp" not in prices):
+                    brackets.append((sid, account.direction, abs(account.quantity), account.cost, stop, target, prices))
+
+        if attempt == 2 and (cancellations or brackets):
+            raise RecoveryRequired("Binance protection still differs from the position after repair")
+        for sid, cid, oid in cancellations:
+            self.cancel(sid, cid, oid)
+        for bracket in brackets:
+            self._bracket(*bracket)
+        return bool(cancellations or brackets)
 
     def _bracket(self, sid, side, quantity, cost, stop, target, prices):
         for role, pct, sign in (("sl", stop, -1), ("tp", target, 1)):
             if not number(pct or 0) or role in prices:
                 continue
             price = cost * (1 + sign * (1 if side == "long" else -1) * number(pct))
+            if role == "tp" and sid in self.retry_targets:
+                bid, ask = self.venues[sid].get_bid_ask()
+                price = max(price, number(ask)) if side == "long" else min(price, number(bid))
             try:
                 self.submit(sid, role, side, quantity, uuid.uuid4().hex, trigger=price)
+            except PostOnlyRejected:
+                self.retry_targets.add(sid)
+                self.logger.warning("Binance passive target deferred | strategy_id=%s", sid)
+                continue
             except SubmissionRejected, ValueError:
-                for cid, oid, *_ in self._active(sid):
-                    self.cancel(sid, cid, oid)
+                self._cancel_protection(sid)
                 self.submit(sid, "close", side, quantity, uuid.uuid4().hex)
                 self.changed.set()
                 raise
+            if role == "tp":
+                self.retry_targets.discard(sid)
             prices[role] = price
 
-    def execute(self, sid, role, quantity, execution_id, side=None, stop=None, target=None):
+    def _cancel_protection(self, sid, *, keep_stop=False):
+        for cid, oid, role, *_ in self._active(sid):
+            if not (keep_stop and role == "sl"):
+                self.cancel(sid, cid, oid)
+
+    def _expiry_close(self, sid, side, quantity, execution_id, quote):
+        price = number(quote[1] if side == "long" else quote[0])
+        try:
+            limit = self.submit(sid, "expiry", side, quantity, execution_id, trigger=price)
+        except SubmissionRejected:
+            self.logger.info("Binance expiry limit rejected | strategy_id=%s", sid)
+            self._cancel_protection(sid)
+            return self.submit(sid, "close", side, quantity, execution_id)
+        try:
+            terminal = self.venues[sid].finish_expiry(limit)
+            filled = number(terminal["executedQty"])
+            if not ZERO <= filled <= quantity or (terminal["status"] == "FILLED" and filled != quantity):
+                raise RuntimeError(f"Inconsistent expiry fill for {sid}")
+        except Exception:
+            # Never submit a second exit on an ambiguous response.
+            self.reconciled = False
+            self.changed.set()
+            raise
+        # A stop that has already triggered cannot be confirmed canceled.
+        # Recover fills before allowing any further exit in that case.
+        self._cancel_protection(sid)
+        remaining = quantity - filled
+        self.logger.info(
+            "Binance expiry limit finished | strategy_id=%s filled=%s remaining=%s", sid, filled, remaining
+        )
+        if not remaining:
+            return terminal
+        market = self.submit(sid, "close", side, remaining, execution_id)
+        return terminal, market
+
+    def execute(self, sid, role, quantity, execution_id, side=None, stop=None, target=None, *, expiry_quote=None):
         with self.lock:
             if self.events:
                 self.sync_events()
@@ -525,9 +710,12 @@ class CryptoAccountManager:
             if not self.reconciled or sid in self.pending:
                 raise RuntimeError(f"Reconcile the account before submitting for {sid}")
             account = self.accounts[sid]
+            passive_exit = role == "close" and expiry_quote is not None and self.key[0] == "binance"
             if quantity <= 0:
                 raise ValueError("Order size must be positive")
             if role == "open":
+                if sid in self.draining:
+                    raise RuntimeError(f"New entry blocked during Binance handoff for {sid}")
                 if account.pending_fees:
                     raise RuntimeError(f"Awaiting BNB commission valuation for {sid}")
                 if self.unallocated < -TOLERANCE or account.equity <= 0:
@@ -541,13 +729,18 @@ class CryptoAccountManager:
                     return None
                 side = account.direction
                 quantity = min(quantity, abs(account.quantity))
-                for cid, oid, *_ in self._active(sid):
-                    self.cancel(sid, cid, oid)
+                self._cancel_protection(sid, keep_stop=passive_exit)
             try:
-                result = self.submit(sid, role, side, quantity, execution_id, stop=stop, target=target)
+                if passive_exit:
+                    result = self._expiry_close(sid, side, quantity, execution_id, expiry_quote)
+                else:
+                    result = self.submit(sid, role, side, quantity, execution_id, stop=stop, target=target)
             except SubmissionRejected, ValueError:
-                if role == "close":
-                    self._protect()
+                if role == "close" and self.reconciled:
+                    if sid in self.pending:
+                        self.refresh()
+                    else:
+                        self._protect()
                 raise
             if role == "open" and (stop or target):
                 # Binance RESULT and Bitget detail already include confirmed execution.

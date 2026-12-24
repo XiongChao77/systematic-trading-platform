@@ -210,7 +210,7 @@ def test_shared_crypto_startup_to_orders_and_restart(tmp_path, monkeypatch):
     monkeypatch.setattr(bnb.requests, "get", minute_close)
     history_reads = []
     fills = []
-    active = set()
+    active = {}
     wallets = ["10000"]
     held = []
     symbol = "BTCUSDT"
@@ -220,6 +220,20 @@ def test_shared_crypto_startup_to_orders_and_restart(tmp_path, monkeypatch):
     requests = []
 
     class Exchange:
+        price_tick = Decimal("0.1")
+        EXPIRY_LIMIT_WAIT_SECONDS = 0
+        finish_expiry = BinanceVenue.finish_expiry
+        _decimal_string = staticmethod(BinanceVenue._decimal_string)
+        _build_execution_report = BinanceVenue._build_execution_report
+        _execution_fills = BinanceVenue._execution_fills
+        _execution_orders = BinanceVenue._execution_orders
+
+        def normalize_order_quantity(self, size):
+            return size
+
+        def get_bid_ask(self):
+            return 62999.9, 63000
+
         _user_stream_enabled = True
         user_stream_connected = True
         managed = True
@@ -233,6 +247,35 @@ def test_shared_crypto_startup_to_orders_and_restart(tmp_path, monkeypatch):
 
         def _request(self, method, path, params, *, signed):
             assert signed and params["symbol"] == symbol
+            if path == "/fapi/v1/openOrders":
+                return [order for order in active.values() if "orderId" in order]
+            if path == "/fapi/v1/openAlgoOrders":
+                return [order for order in active.values() if "algoId" in order]
+            if path == "/fapi/v1/userTrades":
+                return []
+            if path == "/fapi/v1/order":
+                if method == "POST":
+                    assert params["type"] == "LIMIT" and params["timeInForce"] == "GTX"
+                    cid = params["newClientOrderId"]
+                    if "-tp-" in cid:
+                        active[cid] = dict(orderId=cid, clientOrderId=cid, status="NEW", executedQty="0",
+                                           origQty=params["quantity"], positionSide=params["positionSide"])
+                        return active[cid]
+                    assert self.name == "b" and "-expiry-" in cid
+                    assert any(key.startswith("b-sl-") for key in active)
+                    assert not any(key.startswith("b-tp-") for key in active)
+                    assert params["price"] == "63000" and params["side"] == "SELL"
+                    self.expiry_id = cid
+                    return {"orderId": "500", "clientOrderId": cid, "status": "NEW"}
+                assert method == "DELETE" and params["orderId"] == "500"
+                stamp = now_ms()
+                fills.append(fill("500", stamp, symbol, "500", "sell", "close", 63000,
+                                  "0.1", 6300, 0, [], "maker"))
+                result = dict(orderId="500", clientOrderId=self.expiry_id, symbol=symbol, time=stamp,
+                              type="LIMIT", positionSide="LONG", side="SELL", status="CANCELED",
+                              origQty="0.3", executedQty="0.1", avgPrice="63000")
+                fills.append(normalize("orders", result))
+                return result
             requests.append(method)
             if method == "GET":
                 assert path == "/fapi/v1/symbolConfig"
@@ -249,15 +292,21 @@ def test_shared_crypto_startup_to_orders_and_restart(tmp_path, monkeypatch):
         def require_hedge_mode(self):
             pass
 
-        def managed_orders(self):
-            return {cid: cid for cid in active}
+        managed_order_snapshot = BinanceVenue.managed_order_snapshot
+        managed_orders = BinanceVenue.managed_orders
 
         def managed_client_id(self, role, execution_id):
             return f"{self.name}-{role}-{execution_id}"
 
         def managed_submit(self, role, side, quantity, cid, trigger):
+            if role in ("tp", "expiry"):
+                return BinanceVenue.managed_submit(self, role, side, quantity, cid, trigger)
+            if self.name == "b" and role == "close":
+                assert quantity == Decimal("0.2")
+                assert not any(key.startswith("b-") for key in active)
             if trigger:
-                active.add(cid)
+                active[cid] = dict(algoId=cid, clientAlgoId=cid, quantity=str(quantity),
+                                   algoStatus="NEW", positionSide=side.upper())
                 return cid, {}
             price = {"a": 60000, "b": 62000, "c": 63000}[self.name] if role == "open" else 63000
             order_id = str(len(fills) + 1)
@@ -289,12 +338,13 @@ def test_shared_crypto_startup_to_orders_and_restart(tmp_path, monkeypatch):
                     "rp": "150" if role == "close" else "0", "n": charge, "N": asset,
                 },
             }
-            pipelines[0].venue._handle_user_stream_event(event)
-            return order_id, {"orderId": order_id}
+            manager.venues["a"]._handle_user_stream_event(event)
+            return order_id, dict(orderId=order_id, status="FILLED", origQty=str(quantity),
+                                  executedQty=str(quantity), avgPrice=str(price))
 
         def managed_cancel(self, cid, oid):
             assert cid.startswith(self.name + "-")
-            active.remove(cid)
+            del active[cid]
 
         def records(self, stream, start, end):
             history_reads.append(stream)
@@ -379,4 +429,88 @@ def test_shared_crypto_startup_to_orders_and_restart(tmp_path, monkeypatch):
     assert abs(manager.accounts["a"].equity / manager.accounts["a"].units - Decimal("3299.5") / 3000) < Decimal("1e-24")
     assert manager.accounts["b"].quantity == Decimal("0.3")
     assert manager.unallocated == Decimal("1060.5")
+
+    # An idle strategy moves first. The remaining book retains its brackets.
+    from trade.account.handoff import BinanceHandoff
+    from trade.recording.history import register_sources
+
+    register_sources(tmp_path, {p.spec.strategy_id: (*manager.key, p.start_time) for p in pipelines})
+    target_path = tmp_path / "target"
+    target_path.mkdir()
+    (target_path / "hmac_api_key").write_text("destination-key", encoding="utf-8")
+    target_id = resolve_crypto_account_id("binance", target_path)
+    target_fills = []
+    target_positions = []
+
+    class Destination(Exchange):
+        _user_stream_enabled = False
+
+        def managed_order_snapshot(self):
+            return {}
+
+        def managed_submit(self, role, side, quantity, cid, trigger):
+            assert (role, side, trigger) == ("open", "short", None)
+            target_fills.append(fill("101", now_ms(), symbol, "101", "sell", role,
+                                     63000, quantity, quantity * 63000, 0, [], "taker"))
+            target_positions.append(row("short", quantity, 63000))
+            return "101", {"orderId": "101"}
+
+        def records(self, stream, start, end):
+            return [r for r in target_fills if r.stream == stream and start <= r.created_ms <= end]
+
+        def snapshot(self, stream):
+            if stream == "positions":
+                return positions(now_ms(), target_positions)
+            return equity(now_ms(), "10000", 0, "9000")
+
+    destinations = {}
+    for pipeline in pipelines:
+        sid = pipeline.spec.strategy_id
+        pipeline.venue = LogicalVenue(manager, sid)
+        dest = make_pipeline(sid)
+        dest.spec.venue_config.path = target_path
+        dest.spec.account_id = target_id
+        dest.venue = Destination(sid)
+        destinations[sid] = dest
+    client = destinations["a"].venue
+    monkeypatch.setattr(Source, "client", lambda self, session: client)
+    target = CryptoAccountManager(tmp_path, list(destinations.values()))
+    target.initialize(standby=set(destinations))
+    for sid, dest in destinations.items():
+        dest.venue = LogicalVenue(target, sid)
+    handoff = BinanceHandoff(manager, target, destinations)
+    with pytest.raises(RuntimeError, match="blocked"):
+        pipelines[0].venue.submit_order(0.1, False, execution_id="blocked")
+    handoff.advance()
+    assert set(manager.accounts) == {"b", "c"} and len(active) == 4
+    assert pipelines[0].spec.account_id == target_id
+    assert target.accounts["a"].balance == Decimal("3189.5")
+    pipelines[0].venue.submit_order(0.1, False, execution_id="new-wallet")
+    assert target.accounts["a"].quantity == Decimal("-0.1")
+    held.pop(0)
+    wallets[0] = "10550"
+    report = pipelines[1].venue.execute_action(TradeIntent(ActionType.CLOSE, reason="fixed_hold_expired"))
+    assert report.status == "filled"
+    assert [order.status for order in report.orders] == ["cancelled", "filled"]
+    assert [leg.quantity for leg in report.fills] == [0.1, 0.2]
+    handoff.advance()
+    assert set(manager.accounts) == {"c"} and len(active) == 2
+    assert target.accounts["b"].balance == 3300
+    held.clear()
+    pipelines[2].venue.close_position(execution_id="exit-c")
+    handoff.advance()
+    assert not manager.accounts and not active and not handoff.standby
+    manager.refresh()
+    target.refresh()
     manager.close()
+    target.close()
+    for pipeline in pipelines:
+        pipeline.venue = Destination(pipeline.spec.strategy_id)
+    resumed = CryptoAccountManager(tmp_path, pipelines)
+    resumed.initialize()
+    assert resumed.accounts["a"].quantity == Decimal("-0.1")
+    assert resumed.accounts["a"].balance == Decimal("3189.5")
+    assert resumed.accounts["a"].net_transfers == -110
+    assert resumed.accounts["b"].balance == 3300
+    assert resumed.accounts["c"].balance == 3000
+    resumed.close()
