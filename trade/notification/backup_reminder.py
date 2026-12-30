@@ -4,7 +4,6 @@ from datetime import datetime, time
 import json
 from pathlib import Path
 from tempfile import NamedTemporaryFile
-import threading
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
@@ -20,16 +19,7 @@ class BackupReminder:
         self.directory = Path(directory)
         self.state_path = self.directory / "backup_reminder.json"
         self.logger = logger
-        self.stop = threading.Event()
-        self.thread = threading.Thread(target=self._run, name="backup-reminder", daemon=True)
-
-    def start(self):
-        self.thread.start()
-
-    def close(self):
-        self.stop.set()
-        if self.thread.ident is not None:
-            self.thread.join(timeout=6)
+        self.offset = 0
 
     def _save(self, state):
         with NamedTemporaryFile(mode="w", dir=self.directory, encoding="utf-8", delete=False) as handle:
@@ -58,7 +48,7 @@ class BackupReminder:
             chat_id=bot.chat_id,
             text=f"Backup reminder for {month}\n\nBack up this live runner directory:\n{self.directory}",
             reply_markup={"inline_keyboard": [[
-                {"text": "✅ 已完成", "callback_data": task["token"]},
+                {"text": "✅ Completed", "callback_data": task["token"]},
             ]]},
         )
         task.update(last_sent_day=day, chat_id=message["chat"]["id"])
@@ -75,7 +65,7 @@ class BackupReminder:
         # The destination restricts group acknowledgements to users in that chat.
         if task.get("token") != data or task.get("chat_id") != chat.get("id") or sender is None:
             try:
-                bot.call("answerCallbackQuery", callback_query_id=callback["id"], text="此提醒已失效")
+                bot.call("answerCallbackQuery", callback_query_id=callback["id"], text="This reminder has expired.")
             except RuntimeError as exc:
                 self.logger.warning("Backup expiry display failed | %s", exc)
             return
@@ -87,48 +77,30 @@ class BackupReminder:
             self._save({**state, month: completed})
             state[month] = completed
         try:
-            bot.call("answerCallbackQuery", callback_query_id=callback["id"], text="已记录备份完成")
+            bot.call("answerCallbackQuery", callback_query_id=callback["id"], text="Backup confirmed.")
+        except RuntimeError:
+            # The callback can expire before the next idle cycle. Still update the message.
+            self.logger.info("Backup confirmation callback expired")
+        try:
             bot.call(
                 "editMessageText", chat_id=chat["id"], message_id=message["message_id"],
-                text=f"✅ {now:%Y-%m} 备份已完成\n\n{self.directory}",
+                text=f"✅ {now:%Y-%m} Backup complete\n\n{self.directory}",
                 reply_markup={"inline_keyboard": []},
             )
         except RuntimeError as exc:
             self.logger.warning("Backup confirmation display failed | %s", exc)
 
-    def _run(self):
-        try:
-            bot = TelegramNotify(self.credentials, logger=self.logger, timeout=5)
-            state = json.loads(self.state_path.read_text(encoding="utf-8")) if self.state_path.exists() else {}
-        except Exception:
-            self.logger.exception("Backup reminder could not start")
+    def run(self):
+        """Process queued acknowledgements before deciding whether another reminder is due."""
+        now = datetime.now(ZONE)
+        state = json.loads(self.state_path.read_text(encoding="utf-8")) if self.state_path.exists() else {}
+        task = state.get(now.strftime("%Y-%m"))
+        if (not task and now.time() < NOON) or (task and task.get("completed_at")):
             return
-        offset = 0
-        initial_poll = True
-        while not self.stop.is_set():
-            try:
-                now = datetime.now(ZONE)
-                seconds_to_noon = (datetime.combine(now.date(), NOON, ZONE) - now).total_seconds()
-                timeout = 20
-                if initial_poll:
-                    timeout = 0
-                elif seconds_to_noon > 0:
-                    timeout = max(1, min(timeout, int(seconds_to_noon)))
-                updates = bot.call(
-                    "getUpdates", offset=offset, timeout=timeout,
-                    request_timeout=timeout + 5, allowed_updates=["callback_query"],
-                )
-                if self.stop.is_set():
-                    return
-                for update in updates:
-                    if self.stop.is_set():
-                        return
-                    if "callback_query" in update:
-                        self._confirm(bot, state, update["callback_query"], datetime.now(ZONE))
-                    offset = update["update_id"] + 1
-                initial_poll = False
-                if not self.stop.is_set():
-                    self._send_due(bot, state, datetime.now(ZONE))
-            except Exception:
-                self.logger.exception("Backup reminder update failed")
-                self.stop.wait(60)
+        bot = TelegramNotify(self.credentials, logger=self.logger, timeout=5)
+        updates = bot.call("getUpdates", offset=self.offset, timeout=0, allowed_updates=["callback_query"])
+        for update in updates:
+            if "callback_query" in update:
+                self._confirm(bot, state, update["callback_query"], now)
+            self.offset = update["update_id"] + 1
+        self._send_due(bot, state, now)

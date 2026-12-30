@@ -21,8 +21,8 @@ symbol and symbols observed in income history. Use dedicated USDT accounts.
 Other wallet activity can affect cash balances and invalidate reconciliation.
 
 The runner captures the previous day's equity during the first UTC minute.
-After that window it syncs history and account snapshots. A start later in the
-day runs the sync immediately. The initial request covers up to 90 days, subject
+The first idle pass after that window syncs history and account snapshots.
+A start later in the day also waits for the first idle pass. The initial request covers up to 90 days, subject
 to the source's retention and order visibility. Subsequent runs overlap one day
 to refresh late records. Each successful page window and its checkpoint commit
 together. An error prevents advancement past the failed window. Check
@@ -72,3 +72,26 @@ The `local_trace` table imports the execution journals. The `fill_analysis`,
 `execution_analysis`, `fill_execution_links` and `equity_analysis` views expose
 normalized records. The archive contains private account data. Use SQLite's
 backup API to copy a running WAL database.
+
+## Live portfolio performance
+
+For each released Binance BNB rebate, performance reports recognize the
+booked USDT credit at the original fill time. Daily equity and strategy NAV
+include credits earned by the UTC close and subtract credits already present
+in the observed snapshot. This avoids counting the same fee reduction again
+on its release date. A release for an earlier UTC day triggers a refresh of
+the settled curves. Pending rebates have no effect until released.
+The raw snapshots and ledger retain their actual observation and release
+times for cash reconciliation and order sizing.
+
+Cumulative return and drawdown use daily ledger balances until the first
+complete UTC portfolio snapshot, then closing equity including unrealized PnL.
+Later gaps remain empty. Annualization uses elapsed calendar days.
+Sharpe uses consecutive daily observations only.
+Missing period boundaries leave returns and profit unavailable.
+
+Between observations, portfolio profit is the change in equity less external
+flows. Modified Dietz weights each flow by the fraction of the interval remaining
+after it occurred. Period and monthly figures can include the current partial
+day when all strategies have synchronized equity. The standalone ledger report
+continues to measure realized performance for reconciliation.

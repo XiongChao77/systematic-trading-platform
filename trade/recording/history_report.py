@@ -5,7 +5,7 @@ from __future__ import annotations
 import argparse
 from collections import defaultdict
 import csv
-from datetime import date, datetime, time, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal
 import json
 from math import isfinite, sqrt
@@ -105,9 +105,10 @@ def complete_bill_dates(coverage, zone):
     return first, last
 
 
-def risk_metrics(returns, nav, drawdown):
+def risk_metrics(returns, nav, drawdown, *, days=None):
+    days = len(returns) if days is None else days
     try:
-        annual = nav ** (365 / len(returns)) - 1 if returns else None
+        annual = nav ** (365 / days) - 1 if days else None
     except OverflowError:
         annual = None
     volatility = stdev(returns) if len(returns) > 1 else 0
@@ -153,23 +154,73 @@ def wallet_before(db, key, venue, account, at, start, end):
     return Decimal(balance) + (delta if stamp < at else -delta)
 
 
-def report(db, strategy_ids, zone, requested_start, requested_end, *, through_ms=None):
-    coverage = strategy_coverage(
-        db, strategy_ids, "bills",
-        left_ms=day_stamp(requested_start, zone) if requested_start else None,
-        right_ms=day_stamp(requested_end + DAY, zone) if requested_end else None,
-    )
-    first, last = complete_bill_dates(coverage, zone)
-    start, end = requested_start or first, requested_end or last
-    complete_right = day_stamp(end + DAY, zone)
-    right = complete_right if through_ms is None else through_ms
-    if (
-        start < first or start > end or right <= day_stamp(end, zone)
-        or right > complete_right or right > min(row[1] for row in coverage.values())
+def rebate_timings(db, strategy_id, *, released_since=0):
+    """Return fill time, cash release time and the exact booked USDT credit."""
+    for trade, release, fee in db.execute(
+        """SELECT f.created_ms, r.created_ms, r.fee
+           FROM strategy_ledger r
+           LEFT JOIN archive b ON b.venue='binance' AND b.stream='bills'
+             AND b.account_id=substr(r.record_id,1,instr(r.record_id,':')-1)
+             AND b.record_id=substr(r.record_id,instr(r.record_id,':')+1)
+           LEFT JOIN archive f ON f.venue=b.venue AND f.account_id=b.account_id
+             AND f.stream='fills' AND f.strategy_id=r.strategy_id AND f.symbol=b.symbol
+             AND f.record_id=b.symbol || ':' || json_extract(b.payload,'$.trade_id')
+           WHERE r.strategy_id=? AND r.stream='rebates' AND r.created_ms>=?""",
+        (strategy_id, released_since),
     ):
-        raise ValueError(f"Use complete dates within {first} through {last}")
+        if trade is None:
+            raise ValueError(f"Missing fill for released rebate on {strategy_id} at {release}")
+        yield trade, release, Decimal(fee)
 
-    left = day_stamp(start, zone)
+
+def performance_entries(db, strategy_id, left, right):
+    """Recognize released rebates with their fills, including across report boundaries."""
+    yield from db.execute(
+        """SELECT created_ms,profit,fee,funding,transfer FROM strategy_ledger
+           WHERE strategy_id=? AND stream!='rebates' AND created_ms>=? AND created_ms<?""",
+        (strategy_id, left, right),
+    )
+    for trade, _, credit in rebate_timings(db, strategy_id):
+        if left <= trade < right:
+            yield trade, ZERO, credit, ZERO, ZERO
+
+
+def daily_valuations(db, strategy_id, start, stop):
+    """Restate daily equity and NAV without changing observed cash or trading units."""
+    rebates = list(rebate_timings(db, strategy_id))
+    trades = sorted((trade, amount) for trade, _, amount in rebates)
+    releases = sorted((release, amount) for _, release, amount in rebates)
+    earned = paid = ZERO
+    i = j = 0
+    for day, raw in db.execute(
+        """SELECT day,payload FROM utc_daily_equity
+           WHERE strategy_id=? AND day>=? AND day<? ORDER BY day""",
+        (strategy_id, str(start), str(stop)),
+    ):
+        day = date.fromisoformat(day)
+        snapshot = json.loads(raw)
+        equity = Decimal(str(snapshot["equity"]))
+        nav = Decimal(str(snapshot["nav"])) if "nav" in snapshot else None
+        if rebates:
+            boundary = day_stamp(day + DAY, UTC)
+            observed = round(datetime.fromisoformat(snapshot["as_of"]).timestamp() * 1000)
+            while i < len(trades) and trades[i][0] < boundary:
+                earned += trades[i][1]
+                i += 1
+            # A midnight observation can already include releases after the UTC boundary.
+            while j < len(releases) and releases[j][0] <= observed:
+                paid += releases[j][1]
+                j += 1
+            adjustment = earned - paid
+            if adjustment and nav is not None:
+                units = Decimal(snapshot["units"]) if "units" in snapshot else equity / nav
+                nav += adjustment / units
+            equity += adjustment
+        yield day, equity, nav
+
+
+def portfolio_events(db, coverage, left, right):
+    """Collect opening capital, ledger changes and external cash flows."""
     opening = ZERO
     events = defaultdict(lambda: [ZERO, ZERO])
     for key in coverage:
@@ -180,10 +231,7 @@ def report(db, strategy_ids, zone, requested_start, requested_end, *, through_ms
             if logical[1] + 1 < right:
                 raise ValueError(f"Logical ledger is incomplete for {key}")
             opening += Decimal(logical[0])
-            for created, profit, fee, funding, transfer in db.execute(
-                """SELECT created_ms,profit,fee,funding,transfer FROM strategy_ledger
-                   WHERE strategy_id=? AND created_ms<?""", (key, right)
-            ):
+            for created, profit, fee, funding, transfer in performance_entries(db, key, 0, right):
                 delta = sum(map(Decimal, (profit, fee, funding, transfer)))
                 if created < left:
                     opening += delta
@@ -233,6 +281,27 @@ def report(db, strategy_ids, zone, requested_start, requested_end, *, through_ms
         if balance is None:
             raise ValueError(f"No covered source for {key}")
 
+    return opening, events
+
+
+def report(db, strategy_ids, zone, requested_start, requested_end, *, through_ms=None):
+    coverage = strategy_coverage(
+        db, strategy_ids, "bills",
+        left_ms=day_stamp(requested_start, zone) if requested_start else None,
+        right_ms=day_stamp(requested_end + DAY, zone) if requested_end else None,
+    )
+    first, last = complete_bill_dates(coverage, zone)
+    start, end = requested_start or first, requested_end or last
+    complete_right = day_stamp(end + DAY, zone)
+    right = complete_right if through_ms is None else through_ms
+    if (
+        start < first or start > end or right <= day_stamp(end, zone)
+        or right > complete_right or right > min(row[1] for row in coverage.values())
+    ):
+        raise ValueError(f"Use complete dates within {first} through {last}")
+
+    left = day_stamp(start, zone)
+    opening, events = portfolio_events(db, coverage, left, right)
     nav = event_peak = daily_peak = Decimal(1)
     balance = opening
     event_drawdown = ZERO

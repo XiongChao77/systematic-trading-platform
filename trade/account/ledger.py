@@ -64,6 +64,20 @@ CREATE TABLE IF NOT EXISTS strategy_ledger (
     PRIMARY KEY(strategy_id,stream,record_id)
 );
 CREATE INDEX IF NOT EXISTS ledger_time ON strategy_ledger(strategy_id,created_ms);
+CREATE UNIQUE INDEX IF NOT EXISTS rebate_release ON strategy_ledger(record_id) WHERE stream='rebates';
+CREATE VIEW IF NOT EXISTS pending_bnb_rebates AS
+SELECT b.account_id, b.account_id || ':' || b.record_id AS record_id, f.strategy_id,
+       b.created_ms, b.created_ms/60000*60000-60000 AS open_ms,
+       json_extract(b.payload,'$.fee') AS bnb, p.close_usdt
+FROM archive b
+JOIN archive f ON f.venue=b.venue AND f.account_id=b.account_id AND f.stream='fills'
+    AND f.symbol=b.symbol AND f.record_id=b.symbol || ':' || json_extract(b.payload,'$.trade_id')
+JOIN strategy_ledger l ON l.strategy_id=f.strategy_id AND l.stream='fills' AND l.record_id=f.record_id
+LEFT JOIN bnb_spot_closes p ON p.open_ms=b.created_ms/60000*60000-60000
+WHERE b.venue='binance' AND b.stream='bills' AND b.record_id GLOB 'COMMISSION_REBATE:*'
+    AND json_extract(b.payload,'$.asset')='BNB'
+    AND NOT EXISTS (SELECT 1 FROM strategy_ledger r WHERE r.stream='rebates'
+                    AND r.record_id=b.account_id || ':' || b.record_id);
 CREATE TABLE IF NOT EXISTS capital_transfers (
     strategy_id TEXT, reference TEXT, created_ms INTEGER, amount TEXT, units TEXT,
     PRIMARY KEY(strategy_id,reference)
@@ -273,13 +287,23 @@ def replay(db, key, accounts, start, end, owners):
             account.balance += number(amount)
             account.units += number(units)
             entries.append((account.strategy_id, "transfer", ref, stamp, "0", "0", "0", amount))
+    # Releases are internal cash decisions. Restore them independently of today's
+    # reserve. A destination already includes the source credits in its cutover balance.
+    if key[0] == "binance":
+        for sid, account in accounts.items():
+            for (credit,) in db.execute(
+                """SELECT fee FROM strategy_ledger WHERE strategy_id=? AND stream='rebates'
+                   AND record_id GLOB ? AND created_ms>=?""",
+                (sid, key[1] + ":*", cutovers.get(sid, 0)),
+            ):
+                account.balance += number(credit)
     for sid, (_, settled) in departed.items():
         previous = accounts.pop(sid)
         if previous.quantity or previous.pending_fees or abs(previous.balance - settled) > TOLERANCE:
             raise ValueError(f"Source history changed after handoff for {sid}")
     entries = [entry for entry in entries if entry[0] not in departed]
     db.executemany(
-        "DELETE FROM strategy_ledger WHERE strategy_id=? AND created_ms>=?",
+        "DELETE FROM strategy_ledger WHERE strategy_id=? AND created_ms>=? AND stream!='rebates'",
         [(sid, cutovers.get(sid, 0)) for sid in accounts],
     )
     db.executemany("INSERT INTO strategy_ledger VALUES (?,?,?,?,?,?,?,?)", entries)

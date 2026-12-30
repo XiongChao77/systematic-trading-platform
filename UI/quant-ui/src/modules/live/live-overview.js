@@ -93,6 +93,7 @@ export function mountOverview(container, context) {
         <div class="live-portfolio-breakdown">
           <section class="panel live-portfolio-chart-panel">
             <h2>Period Performance</h2>
+            <p class="live-data-coverage">Returns and profit include open positions through the latest valuation. Missing equity records are shown as —.</p>
             <div class="live-portfolio-table-wrap">
               <table class="live-portfolio-table">
                 <thead><tr><th scope="col">Period</th><th scope="col">Return</th>
@@ -217,7 +218,7 @@ export function mountOverview(container, context) {
     const status = find("growth-status");
     status.classList.toggle("portfolio-warning", !data.length);
     status.textContent = data.length
-      ? "Portfolio cumulative realized return, adjusted for deposits and withdrawals."
+      ? "Cumulative return includes unrealized PnL and adjusts for deposits and withdrawals."
       : "Waiting for archived portfolio returns.";
     if (data.length) {
       const lastDay = Date.parse(data.at(-1).time);
@@ -312,7 +313,7 @@ export function mountOverview(container, context) {
   function render(payload) {
     const { metrics, growth_series: rows } = payload;
     report = payload;
-    const startDate = inceptionDate.format(new Date(payload.strategy_start));
+    const startDate = inceptionDate.format(new Date(metrics?.return_start ?? payload.strategy_start));
     find("portfolio-subtitle").textContent = `Portfolio · USDT · Since ${startDate}`;
     renderValue(find("return"), metrics?.total_return, ratio, pnlTone(metrics?.total_return));
     renderValue(find("annualized-return"), metrics?.annualized_return, ratio, pnlTone(metrics?.annualized_return));
@@ -355,13 +356,13 @@ export function mountOverview(container, context) {
       const payload = await loadLiveOverview({ signal: controller.signal });
       if (disposed) return;
       const { metrics } = payload;
-      const stale = payload.as_of?.slice(0, 10) < utcDate(Date.now());
+      const stale = metrics && metrics.end < utcDate(Date.now() - DAY_MS);
       find("notice").classList.toggle("portfolio-warning", !payload.available || !metrics || stale);
-      if (!payload.available) {
-        find("notice").textContent = "No archived portfolio performance is available.";
+      if (!payload.available || payload.basis !== "equity") {
+        find("notice").textContent = "Waiting for the daily equity report.";
       } else {
         find("notice").textContent = metrics
-          ? `${metrics.start} to ${metrics.end} UTC${stale ? " · Update pending" : ""}`
+          ? `Daily equity · ${metrics.start} to ${metrics.end} UTC · ${metrics.observations} observations${stale ? " · Update pending" : ""}`
           : "Waiting for archived portfolio valuations.";
         if (payload.updated_at !== report?.updated_at || payload.runner_id !== report?.runner_id) render(payload);
       }

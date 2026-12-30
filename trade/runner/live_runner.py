@@ -52,6 +52,7 @@ from trade.core.protocol import (
 from trade.core.execution import ExecutionEvent, ExecutionReport
 from trade.runner.connection_state import pipeline_can_trade, pipeline_connection
 from trade.runner.account_execution import AccountExecution
+from trade.runner.idle_scheduler import IdleScheduler
 from trade.runner.stage_timing import StageTiming
 from trade.runner.config import BrokerConfig
 from trade.runner.identity import validate_strategy_ids, display_name
@@ -1071,6 +1072,7 @@ class LiveRunner:
         self._handoff_thread = None
         self._extra_adapters = []
         self._account_execution = AccountExecution(self.logger)
+        self._idle_scheduler = IdleScheduler(self.logger, self.wait_for_execution, self._trading_is_idle)
         self._failure_notifications = ExecutionFailureNotifications(self.runner_id, self.logger)
         self.data_check_timer = None
         self._data_check_timer_interval_ms = 0
@@ -2087,7 +2089,9 @@ class LiveRunner:
                 self._stop_requested.wait(25)
 
     def _trading_is_idle(self) -> bool:
-        if self._closed or not self._events.empty() or not self._calculation_lock.acquire(blocking=False):
+        if self._closed or self._stop_requested.is_set() or not self._events.empty():
+            return False
+        if not self._calculation_lock.acquire(blocking=False):
             return False
         try:
             return self._events.empty() and self._account_execution.is_idle()
@@ -2573,10 +2577,14 @@ class LiveRunner:
         terminal_thread = None
         try:
             self.initialize()
+            for manager in self._crypto_accounts:
+                if manager.bnb:
+                    manager.bnb.register_idle_tasks(self._idle_scheduler)
             if self._daily_history is not None:
-                self._daily_history.start()
+                self._daily_history.start(self._idle_scheduler)
             if self._backup_reminder is not None:
-                self._backup_reminder.start()
+                self._idle_scheduler.add("backup-reminder", self._backup_reminder.run)
+            self._idle_scheduler.start()
             self.logger.info("Live runner started")
             if sys.stdin is not None and sys.stdin.isatty() and os.name != "nt":
                 terminal_thread = threading.Thread(
@@ -2603,6 +2611,8 @@ class LiveRunner:
                     self._process_event(event)
                 except queue.Empty:
                     pass
+                if self._events.empty():
+                    self._idle_scheduler.notify()
 
         except KeyboardInterrupt:
             self.logger.info("Live runner stopped by user")
@@ -2624,9 +2634,9 @@ class LiveRunner:
         if market_schedule_thread is not None:
             self._market_schedule_stop.set()
             market_schedule_thread.join()
-        reminder = getattr(self, "_backup_reminder", None)
-        if reminder is not None:
-            reminder.close()
+        scheduler = getattr(self, "_idle_scheduler", None)
+        if scheduler is not None:
+            scheduler.close()
         payout_reminder = getattr(self, "_payout_reminder", None)
         if payout_reminder is not None:
             payout_reminder.close()

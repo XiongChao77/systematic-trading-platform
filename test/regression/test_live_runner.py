@@ -224,6 +224,8 @@ def test_shared_crypto_startup_to_orders_and_restart(tmp_path, monkeypatch):
         EXPIRY_LIMIT_WAIT_SECONDS = 0
         finish_expiry = BinanceVenue.finish_expiry
         _decimal_string = staticmethod(BinanceVenue._decimal_string)
+        _floor_to_step = staticmethod(BinanceVenue._floor_to_step)
+        _trigger_price = BinanceVenue._trigger_price
         _build_execution_report = BinanceVenue._build_execution_report
         _execution_fills = BinanceVenue._execution_fills
         _execution_orders = BinanceVenue._execution_orders
@@ -251,6 +253,13 @@ def test_shared_crypto_startup_to_orders_and_restart(tmp_path, monkeypatch):
                 return [order for order in active.values() if "orderId" in order]
             if path == "/fapi/v1/openAlgoOrders":
                 return [order for order in active.values() if "algoId" in order]
+            if path == "/fapi/v1/algoOrder":
+                assert method == "POST" and params["algoType"] == "CONDITIONAL"
+                assert params["type"] == "STOP_MARKET" and params["workingType"] == "CONTRACT_PRICE"
+                cid = params["clientAlgoId"]
+                active[cid] = dict(algoId=cid, clientAlgoId=cid, quantity=params["quantity"],
+                                   algoStatus="NEW", positionSide=params["positionSide"])
+                return active[cid]
             if path == "/fapi/v1/userTrades":
                 return []
             if path == "/fapi/v1/order":
@@ -299,15 +308,11 @@ def test_shared_crypto_startup_to_orders_and_restart(tmp_path, monkeypatch):
             return f"{self.name}-{role}-{execution_id}"
 
         def managed_submit(self, role, side, quantity, cid, trigger):
-            if role in ("tp", "expiry"):
+            if role in ("sl", "tp", "expiry"):
                 return BinanceVenue.managed_submit(self, role, side, quantity, cid, trigger)
             if self.name == "b" and role == "close":
                 assert quantity == Decimal("0.2")
                 assert not any(key.startswith("b-") for key in active)
-            if trigger:
-                active[cid] = dict(algoId=cid, clientAlgoId=cid, quantity=str(quantity),
-                                   algoStatus="NEW", positionSide=side.upper())
-                return cid, {}
             price = {"a": 60000, "b": 62000, "c": 63000}[self.name] if role == "open" else 63000
             order_id = str(len(fills) + 1)
             asset, charge = ("BNB", "0.001") if self.name == "a" and role == "open" else ("USDT", "0")
@@ -430,6 +435,16 @@ def test_shared_crypto_startup_to_orders_and_restart(tmp_path, monkeypatch):
     assert manager.accounts["b"].quantity == Decimal("0.3")
     assert manager.unallocated == Decimal("1060.5")
 
+    fills.append(normalize("bills", {
+        "time": fills[0].created_ms, "incomeType": "COMMISSION_REBATE", "asset": "BNB",
+        "tranId": "124", "income": "0.0002", "symbol": symbol, "tradeId": "1",
+    }))
+    manager.bnb.collect_rebates()
+    manager.bnb.settle_rebates()
+    assert manager.accounts["a"].balance == Decimal("3189.6")
+    assert manager.unallocated == Decimal("1060.4")
+    assert manager.events.wallet == Decimal("10100")
+
     # An idle strategy moves first. The remaining book retains its brackets.
     from trade.account.handoff import BinanceHandoff
     from trade.recording.history import register_sources
@@ -484,7 +499,7 @@ def test_shared_crypto_startup_to_orders_and_restart(tmp_path, monkeypatch):
     handoff.advance()
     assert set(manager.accounts) == {"b", "c"} and len(active) == 4
     assert pipelines[0].spec.account_id == target_id
-    assert target.accounts["a"].balance == Decimal("3189.5")
+    assert target.accounts["a"].balance == Decimal("3189.6")
     pipelines[0].venue.submit_order(0.1, False, execution_id="new-wallet")
     assert target.accounts["a"].quantity == Decimal("-0.1")
     held.pop(0)
@@ -509,7 +524,7 @@ def test_shared_crypto_startup_to_orders_and_restart(tmp_path, monkeypatch):
     resumed = CryptoAccountManager(tmp_path, pipelines)
     resumed.initialize()
     assert resumed.accounts["a"].quantity == Decimal("-0.1")
-    assert resumed.accounts["a"].balance == Decimal("3189.5")
+    assert resumed.accounts["a"].balance == Decimal("3189.6")
     assert resumed.accounts["a"].net_transfers == -110
     assert resumed.accounts["b"].balance == 3300
     assert resumed.accounts["c"].balance == 3000

@@ -409,6 +409,7 @@ class CryptoAccountManager:
                     equity=float(a.equity),
                     balance=float(a.balance),
                     nav=float(a.equity / a.units),
+                    units=str(a.units),
                     as_of=observed.isoformat(),
                 )
             )
@@ -523,6 +524,9 @@ class CryptoAccountManager:
             if conditional_only:
                 stops = venue.managed_order_snapshot(conditional_only=True)
                 still_open = cid in stops or any(order.order_id == oid for order in stops.values())
+            elif self.key[0] == "binance" and executed is not None:
+                # The limit cancel returned CANCELED with matching fills. Open orders can lag.
+                still_open = False
             else:
                 still_open = cid in venue.managed_orders()
             if still_open:

@@ -1,7 +1,7 @@
-"""Build cached portfolio details from the account bills and fills archive."""
+"""Build portfolio performance from daily strategy equity, cash flows and fills."""
 
 from collections import defaultdict
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 import json
 import sqlite3
@@ -9,7 +9,8 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 
 from trade.recording.history_report import (
-    TRADING_BILLS, bill_amount, check_coverage, strategy_coverage, complete_bill_dates, day_stamp, report, risk_metrics,
+    TRADING_BILLS, check_coverage, complete_bill_dates, daily_valuations, day_stamp, performance_entries,
+    portfolio_events, risk_metrics, strategy_coverage,
 )
 
 
@@ -35,45 +36,122 @@ def _win_rate(profits):
     return sum(value > 0 for value in profits) / len(profits) if profits else None
 
 
-def _settled_performance(rows, cutoff):
+def _equity_path(db, strategy_ids, start, right, today, inception):
+    """Value each complete portfolio once per UTC day and adjust for external flows."""
+    left = day_stamp(start, UTC)
+    opening, events = portfolio_events(db, strategy_ids, left, right)
+    cutoff = min(today, _day(right))
+    snapshots = defaultdict(dict)
+    for key in strategy_ids:
+        for day, value, _ in daily_valuations(db, key, start - DAY, cutoff):
+            snapshots[day][key] = value
+        if cutoff == today and right > day_stamp(today, UTC):
+            current = db.execute(
+                "SELECT equity, through_ms FROM logical_accounts WHERE strategy_id=?", (key,)
+            ).fetchone()
+            if current and current[1] in (right, right - 1):
+                snapshots[today][key] = Decimal(current[0])
+
+    equity = {
+        day: sum(values.values(), ZERO) for day, values in snapshots.items()
+        if len(values) == len(strategy_ids)
+    }
+    # Use settled ledger balances only before the first complete portfolio snapshot.
+    # The first snapshot replaces the balance, so its unrealized PnL enters once.
+    first_snapshot = min(equity, default=cutoff)
+    if start < first_snapshot:
+        changes = defaultdict(Decimal)
+        for stamp, (delta, _) in events.items():
+            day = _day(stamp)
+            if day < first_snapshot:
+                changes[day] += delta
+        balance = opening
+        day = start
+        while day < first_snapshot:
+            balance += changes[day]
+            equity[day] = balance
+            day += DAY
+    if start == inception or start < first_snapshot:
+        equity.setdefault(start - DAY, opening)
+    if not equity:
+        return {}, {}
+    days = sorted(equity)
+    baseline = days[0]
+    previous = equity[baseline]
+    if previous <= 0:
+        raise ValueError("Portfolio opening equity must be positive")
+    nav = {baseline: Decimal(1)}
+    profit = {baseline: ZERO}
+    flows = sorted((stamp, flow) for stamp, (_, flow) in events.items() if flow)
+    for previous_day, day in zip(days, days[1:]):
+        begin = day_stamp(previous_day + DAY, UTC)
+        finish = min(right, day_stamp(day + DAY, UTC))
+        # Modified Dietz weights each transfer by its time in the portfolio.
+        net = weighted = ZERO
+        for stamp, flow in flows:
+            if begin <= stamp < finish:
+                net += flow
+                weighted += flow * (finish - stamp) / (finish - begin)
+        change = equity[day] - previous - net
+        capital = previous + weighted
+        if nav[previous_day] == 0:
+            # A total loss ends the return series until a new baseline is set.
+            break
+        if capital <= 0 and change:
+            raise ValueError(f"Cannot value portfolio with nonpositive capital on {day}")
+        factor = 1 + change / capital if capital > 0 else Decimal(1)
+        if factor < 0:
+            raise ValueError(f"Negative portfolio NAV on {day}")
+        nav[day] = nav[previous_day] * factor
+        profit[day] = profit[previous_day] + change
+        previous = equity[day]
+    return nav, profit
+
+
+def _settled_performance(nav, cutoff):
     series = []
     returns = []
-    peak = 1.0
-    peak_day = rows[0][0] - DAY
+    if not nav:
+        return series, None
+    baseline = min(nav)
+    peak = Decimal(1)
+    peak_day = baseline
     longest = None
     underwater = False
-    for day, _, nav, daily_return, drawdown in rows:
-        if day >= cutoff:
-            break
-        recovered = nav >= peak
+    for day, value in nav.items():
+        if day == baseline or day >= cutoff:
+            continue
+        recovered = value >= peak
         if underwater or not recovered:
             days = (day - peak_day).days
             if longest is None or days >= longest["days"]:
                 longest = {"days": days, "recovered": recovered}
         if recovered:
-            peak, peak_day = nav, day
+            peak, peak_day = value, day
         underwater = not recovered
-        returns.append(daily_return)
-        series.append({"date": day.isoformat(), "return": nav - 1, "drawdown": drawdown})
+        prior = nav.get(day - DAY)
+        if prior:
+            returns.append(float(value / prior - 1))
+        series.append({"date": day.isoformat(), "return": float(value - 1), "drawdown": float(value / peak - 1)})
     if not series:
         return series, None
     nav_growth = series[-1]["return"]
-    max_drawdown = -min(row["drawdown"] for row in series)
+    days = (date.fromisoformat(series[-1]["date"]) - baseline).days
+    max_drawdown = max(0.0, -min(row["drawdown"] for row in series))
     return series, {
-        "start": series[0]["date"], "end": series[-1]["date"], "days": len(series),
+        "start": series[0]["date"], "end": series[-1]["date"], "days": days,
+        "return_start": (baseline + DAY).isoformat(), "observations": len(series),
         "total_return": nav_growth, "longest_drawdown": longest,
-        **risk_metrics(returns, 1 + nav_growth, max_drawdown),
+        **risk_metrics(returns, 1 + nav_growth, max_drawdown, days=days),
     }
 
 
-def _calculate(db, strategy_ids, start, right, today, is_idle):
+def _calculate(db, strategy_ids, start, right, today, is_idle, inception):
     end = _day(right - 1)
     left = day_stamp(start, UTC)
-    rows, _ = report(db, strategy_ids, UTC, start, end, through_ms=right)
+    nav, profits_by_day = _equity_path(db, strategy_ids, start, right, today, inception)
     if not is_idle():
         raise InterruptedError
-    nav = {day: value for day, _, value, _, _ in rows}
-    net_pnl = defaultdict(Decimal)
     fees = pre_fee_pnl = turnover = ZERO
     closes = {}
     for strategy_id in strategy_ids:
@@ -81,23 +159,18 @@ def _calculate(db, strategy_ids, start, right, today, is_idle):
             raise InterruptedError
         logical = db.execute("SELECT 1 FROM logical_accounts WHERE strategy_id=?", (strategy_id,)).fetchone()
         if logical:
-            for ms, profit, fee, funding in db.execute(
-                """SELECT created_ms,profit,fee,funding FROM strategy_ledger
-                   WHERE strategy_id=? AND created_ms>=? AND created_ms<?""", (strategy_id,left,right)
-            ):
-                net_pnl[_day(ms)] += Decimal(profit) + Decimal(fee) + Decimal(funding)
+            for _, profit, fee, _, _ in performance_entries(db, strategy_id, left, right):
                 fees -= Decimal(fee)
                 pre_fee_pnl += Decimal(profit)
         else:
-            for ms, payload in db.execute(
-                """SELECT created_ms, payload FROM archive
+            for payload, in db.execute(
+                """SELECT payload FROM archive
                    WHERE strategy_id=? AND stream='bills' AND created_ms>=? AND created_ms<?""",
                 (strategy_id, left, right),
             ):
                 bill = json.loads(payload)
                 if bill["asset"] != "USDT" or bill["kind"] not in TRADING_BILLS:
                     continue
-                net_pnl[_day(ms)] += bill_amount(bill)
                 if bill["kind"] != "funding":
                     fees -= Decimal(bill.get("fee") or "0")
                     pre_fee_pnl += Decimal(bill.get("amount") or "0")
@@ -128,8 +201,8 @@ def _calculate(db, strategy_ids, start, right, today, is_idle):
     def return_since(first, last):
         if last < first:
             return None
-        opening_nav = nav.get(first - DAY, 1.0)
-        return nav[last] / opening_nav - 1 if opening_nav > 0 else None
+        opening_nav = nav.get(first - DAY)
+        return float(nav[last] / opening_nav - 1) if opening_nav and last in nav else None
 
     def period(label, first):
         first = max(first, start)
@@ -138,8 +211,8 @@ def _calculate(db, strategy_ids, start, right, today, is_idle):
         return {
             "label": label,
             "return": return_since(first, end),
-            "profit": float(sum((value for day, value in net_pnl.items() if day >= first), ZERO))
-            if covered else None,
+            "profit": float(profits_by_day[end] - profits_by_day[first - DAY])
+            if covered and end in profits_by_day and first - DAY in profits_by_day else None,
             "trades": len(profits) if covered else None,
             "win_rate": _win_rate(profits),
         }
@@ -161,8 +234,9 @@ def _calculate(db, strategy_ids, start, right, today, is_idle):
         })
         month_start = next_month
 
-    series, metrics = _settled_performance(rows, min(today, _day(right)))
+    series, metrics = _settled_performance(nav, min(today, _day(right)))
     return {
+        "basis": "equity",
         "metrics": metrics,
         "strategy_ids": sorted(strategy_ids),
         "coverage_start": start.isoformat(),
@@ -222,7 +296,7 @@ def publish_portfolio_details(directory, strategy_ids, strategy_start, runner_id
             return True
         for strategy_id in strategy_ids:
             check_coverage(db, strategy_id, "fills", day_stamp(start, UTC), right)
-        payload = _calculate(db, strategy_ids, start, right, today, is_idle)
+        payload = _calculate(db, strategy_ids, start, right, today, is_idle, strategy_start)
         payload.update(runner_id=runner_id, strategy_start=str(strategy_start), updated_at=datetime.now(UTC).isoformat())
         if not is_idle():
             return False

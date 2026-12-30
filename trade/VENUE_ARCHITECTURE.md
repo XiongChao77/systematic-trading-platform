@@ -205,6 +205,23 @@ protection. Read open orders again after writes and allow one corrective
 pass. A persistent mismatch leaves the account unreconciled. Post-only
 rejections remain eligible for retry at the next check.
 
+### Idle work
+
+The live loop signals one idle worker when its event queue drains or its existing
+queue wait times out. The worker waits for submitted account operations and
+checks for trading activity before each task. A new notification supersedes
+the current pass. No trading thread waits for idle work to finish.
+
+Rebate collection, release, reserve maintenance, archive sync, portfolio
+reporting, curve generation and monthly backup reminders run serially.
+Intervals are minimum delays. A task due between candles waits for the next
+idle pass and runs once. An interrupted report stays due. A failed task
+does not prevent the remaining tasks from running. Telegram backup button
+responses are collected on idle passes while confirmation is outstanding.
+
+Commission pricing, order protection, account reconciliation and UTC midnight
+equity capture retain their independent triggers.
+
 ### Binance BNB fees and reserve
 
 The fee currency and signed quantity come from each actual fill. For a BNB
@@ -214,6 +231,20 @@ shared candle cache is keyed by UTC open time. Raw archive data retains the
 exchange amounts. Only USDT fees appear in the strategy ledger. Paying
 BNB leaves wallet USDT unchanged and releases the equivalent USDT into
 unallocated funds. BNB inventory and its price changes belong to the wallet.
+
+The idle worker checks the preceding day of income at most every five minutes
+and processes archived BNB commission rebates at most once per minute. Each rebate must match a
+booked fill by Binance account, symbol and trade ID. It uses the last closed
+BNBUSDT spot minute before the rebate timestamp. The worker releases the
+full USDT equivalent from unallocated funds to the owning strategy, without
+changing units, selling BNB or changing the exchange wallet balance.
+
+The `pending_bnb_rebates` view lists matched bills awaiting release. Missing
+prices and insufficient funds defer the credit without blocking orders.
+Only the source wallet can release funds to a strategy still on that wallet.
+The ledger records each release as a positive fee in `rebates` at release
+time, keyed by account and income transaction ID. Replay preserves the
+original credit. A handoff carries released credits in its opening balance.
 
 Pricing runs outside the account lock. Positions and protection can update
 before pricing finishes. New entries for the affected strategy wait for
@@ -230,7 +261,8 @@ directory in the top-level configuration relative to the live config file.
 
 This setting authorizes real conversions and requires the configured Telegram
 notifier. The Binance Futures fee discount switch is managed separately.
-Every ten minutes, value available BNB at the latest closed spot minute.
+When ten minutes have elapsed, the next idle pass values available BNB at
+the latest closed spot minute.
 Below 20 USDT request enough BNB to reach 50 USDT. Use Futures Convert
 inside the USD-M wallet. Reject quotes outside 1% of the reference and
 require both unallocated and withdrawable USDT to cover the full cost.

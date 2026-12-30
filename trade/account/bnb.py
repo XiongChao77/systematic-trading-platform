@@ -4,11 +4,13 @@ import threading
 import time
 from contextlib import closing
 from dataclasses import replace
+from datetime import UTC, datetime
 from decimal import ROUND_DOWN, Decimal
 
 import requests
 
 from trade.account.ledger import number
+from trade.recording.archive import save_rows
 from trade.recording.history import connect
 from trade.recording.history_records import DAY_MS
 
@@ -51,6 +53,7 @@ def spot_close(path, minute):
 class BnbService(threading.Thread):
     MINIMUM = Decimal(20)
     TARGET = Decimal(50)
+    REBATE_PRICE_BATCH = 10
 
     def __init__(self, manager, pipeline):
         super().__init__(daemon=True, name=f"bnb-{manager.key[1]}")
@@ -60,6 +63,14 @@ class BnbService(threading.Thread):
         self.enabled = getattr(pipeline.spec, "bnb_reserve", False)
         self.notifier = pipeline.notifier if self.enabled else None
         self.wake = threading.Event()
+        self.rebates_changed = None
+        self.is_idle = lambda: not manager.stop.is_set()
+
+    def register_idle_tasks(self, scheduler):
+        self.is_idle = scheduler.is_idle
+        scheduler.add(f"rebate-collection-{self.account}", self.collect_rebates, interval=300)
+        scheduler.add(f"rebate-release-{self.account}", self.settle_rebates, interval=60)
+        scheduler.add(f"bnb-reserve-{self.account}", self.maintain, interval=600)
 
     def settle(self):
         m = self.manager
@@ -95,6 +106,86 @@ class BnbService(threading.Thread):
                             available -= delta
                     m._persist(db, accounts, m.real_equity, available, now_ms(), checked=False)
                 m.accounts, m.unallocated = accounts, available
+
+    def collect_rebates(self):
+        """BNB income can arrive well after the fill without a USDT wallet event."""
+        m = self.manager
+        end = now_ms()
+        with requests.Session() as session:
+            client = m.source.client(session)
+            rebates = [
+                r for r in client.records("bills", max(m.start, end - DAY_MS), end)
+                if r.record_id.startswith("COMMISSION_REBATE:") and r.payload["asset"] == "BNB"
+            ]
+        if not rebates or not self.is_idle():
+            return
+        with m.lock, closing(connect(m.path)) as db:
+            with db:
+                db.execute("BEGIN IMMEDIATE")
+                if not self.is_idle() or m._revision(db) != m.revision:
+                    return
+                save_rows(db, m.source, rebates)
+                revision = m._revision(db)
+            m.revision = revision
+
+    def settle_rebates(self):
+        """Release only funded USDT credits. Unpriced or unfunded bills stay pending."""
+        m = self.manager
+        with closing(connect(m.path)) as db:
+            minutes = db.execute(
+                """SELECT DISTINCT open_ms FROM pending_bnb_rebates
+                   WHERE account_id=? AND close_usdt IS NULL ORDER BY open_ms LIMIT ?""",
+                (self.account, self.REBATE_PRICE_BATCH),
+            ).fetchall()
+        for (minute,) in minutes:
+            if not self.is_idle() or self.wake.is_set():
+                return
+            spot_close(m.path, minute)
+
+        with m.lock, closing(connect(m.path)) as db:
+            if not self.is_idle() or not m.reconciled or m.pending or m.unallocated <= 0:
+                return
+            if m.events and (not m.events.connected or not m.events.queue.empty()):
+                return
+            accounts = m.accounts.copy()
+            available = m.unallocated
+            stamp = now_ms()
+            with db:
+                db.execute("BEGIN IMMEDIATE")
+                if m._revision(db) != m.revision or db.execute(
+                    "SELECT 1 FROM bnb_reserve WHERE account_id=? AND pending_quote IS NOT NULL",
+                    (self.account,),
+                ).fetchone():
+                    return
+                rows = db.execute(
+                    """SELECT strategy_id,record_id,bnb,close_usdt FROM pending_bnb_rebates
+                       WHERE account_id=? AND close_usdt IS NOT NULL ORDER BY created_ms,record_id""",
+                    (self.account,),
+                ).fetchall()
+                for sid, rid, bnb, price in rows:
+                    account = accounts.get(sid)
+                    if not account or account.pending_fees or account.units <= 0:
+                        continue
+                    credit = number(bnb) * number(price)
+                    if credit <= 0 or credit > available:
+                        continue
+                    db.execute(
+                        "INSERT INTO strategy_ledger VALUES (?, 'rebates', ?, ?, '0', ?, '0', '0')",
+                        (sid, rid, stamp, str(credit)),
+                    )
+                    accounts[sid] = replace(account, balance=account.balance + credit)
+                    available -= credit
+                if available == m.unallocated:
+                    return
+                m._persist(db, accounts, m.real_equity, available, stamp, checked=False)
+                db.execute(
+                    "INSERT OR REPLACE INTO account_reconciliation VALUES (?,?,?,?,?)",
+                    (*m.key, stamp, str(m.real_equity), str(available)),
+                )
+            m.accounts, m.unallocated = accounts, available
+            m.updated = datetime.now(UTC)
+        if self.rebates_changed is not None:
+            self.rebates_changed.set()
 
     def request(self, method, endpoint, **params):
         return self.venue._request(method, "/fapi/" + endpoint, params, signed=True)
@@ -135,6 +226,8 @@ class BnbService(threading.Thread):
         return True
 
     def maintain(self):
+        if not self.enabled:
+            return
         m = self.manager
         with closing(connect(m.path)) as db, db:
             db.execute("INSERT OR IGNORE INTO bnb_reserve(account_id) VALUES (?)", (self.account,))
@@ -152,6 +245,8 @@ class BnbService(threading.Thread):
                 return
         stamp = now_ms()
         price = spot_close(m.path, stamp - stamp % 60_000 - 60_000)
+        if not self.is_idle():
+            return
         balances = {row["asset"]: row for row in self.request("GET", "v3/balance")}
         held = number(balances["BNB"]["availableBalance"])
         if held < 0:
@@ -165,6 +260,8 @@ class BnbService(threading.Thread):
         spendable = number(balances["USDT"]["maxWithdrawAmount"])
         quantity = (needed / price).quantize(Decimal("0.00000001"), rounding=ROUND_DOWN)
         cost = needed
+        if not self.is_idle():
+            return
         if min(m.unallocated, spendable) >= needed:
             quote = self.request(
                 "POST", "v1/convert/getQuote", fromAsset="USDT", toAsset="BNB", toAmount=format(quantity, "f")
@@ -175,6 +272,7 @@ class BnbService(threading.Thread):
             with m.lock:
                 if (
                     m.stop.is_set()
+                    or not self.is_idle()
                     or not self.enabled
                     or not m.reconciled
                     or m.pending
@@ -184,30 +282,32 @@ class BnbService(threading.Thread):
                     or abs(m.events.wallet - number(balances["USDT"]["balance"])) > Decimal("0.00001")
                 ):
                     return
-                if min(m.unallocated, spendable) >= max(needed, cost):
-                    qid = str(quote["quoteId"])
-                    # Commit intent before the only money-moving request. An uncertain
-                    # response is resolved by quote ID, never by submitting again.
-                    with closing(connect(m.path)) as db, db:
-                        changed = db.execute(
-                            "UPDATE bnb_reserve SET pending_quote=? WHERE account_id=? AND pending_quote IS NULL",
-                            (qid, self.account),
-                        )
-                        if changed.rowcount != 1:
-                            return
-                        db.execute(
-                            "INSERT INTO bnb_conversions VALUES (?,?,?,?,?,?)",
-                            (self.account, qid, now_ms(), str(cost), str(quantity), "PENDING"),
-                        )
-                    try:
-                        self.request("POST", "v1/convert/acceptQuote", quoteId=qid)
-                    finally:
-                        m.events.next_check = 0
-                        m.changed.set()
-                    for delay in (0.2, 1, 2):
-                        if m.stop.wait(delay) or self.confirm(qid):
-                            return
-                    raise RuntimeError("BNB conversion awaiting confirmation")
+                if min(m.unallocated, spendable) < max(needed, cost):
+                    return
+                qid = str(quote["quoteId"])
+                # Commit intent before the only money-moving request. An uncertain
+                # response is resolved by quote ID, never by submitting again.
+                with closing(connect(m.path)) as db, db:
+                    changed = db.execute(
+                        "UPDATE bnb_reserve SET pending_quote=? WHERE account_id=? AND pending_quote IS NULL",
+                        (qid, self.account),
+                    )
+                    if changed.rowcount != 1:
+                        return
+                    db.execute(
+                        "INSERT INTO bnb_conversions VALUES (?,?,?,?,?,?)",
+                        (self.account, qid, now_ms(), str(cost), str(quantity), "PENDING"),
+                    )
+                try:
+                    self.request("POST", "v1/convert/acceptQuote", quoteId=qid)
+                finally:
+                    m.events.next_check = 0
+                    m.changed.set()
+            # The durable pending quote prevents a second conversion during confirmation.
+            for delay in (0.2, 1, 2):
+                if m.stop.wait(delay) or self.confirm(qid):
+                    return
+            raise RuntimeError("BNB conversion awaiting confirmation")
         self.alert(
             f"Insufficient funds. No BNB purchased.\nBNB value {value:.4f} USDT, target 50 USDT.\n"
             f"Required {cost:.4f}, unallocated {m.unallocated:.4f}, withdrawable {spendable:.4f} USDT.\n"
@@ -215,8 +315,8 @@ class BnbService(threading.Thread):
         )
 
     def run(self):
+        """Price live commissions promptly even while idle work is suspended."""
         m = self.manager
-        next_check = 0
         while not m.stop.is_set():
             self.wake.clear()
             if m.stop.is_set():
@@ -226,12 +326,5 @@ class BnbService(threading.Thread):
             except Exception:
                 m.logger.exception("BNB commission valuation pending")
                 self.wake.wait(5)
-                continue
-            if self.enabled and time.monotonic() >= next_check:
-                next_check = time.monotonic() + 600
-                try:
-                    self.maintain()
-                except Exception as exc:  # noqa: BLE001 - avoid logging signed URLs
-                    m.logger.error("BNB reserve check failed | error=%s", type(exc).__name__)
-                    next_check = time.monotonic() + 60
-            self.wake.wait(max(0, next_check - time.monotonic()) if self.enabled else None)
+            else:
+                self.wake.wait()

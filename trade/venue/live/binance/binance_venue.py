@@ -1520,7 +1520,7 @@ class BinanceVenue(CryptoExchangeVenue, AccountDashboard):
             "type": "STOP_MARKET",
             "triggerPrice": trigger_price,
             "closePosition": "true",
-            "workingType": "MARK_PRICE",
+            "workingType": "CONTRACT_PRICE",
             "clientAlgoId": client_algo_id,
         }
         if position_side is not None:
@@ -1792,7 +1792,7 @@ class BinanceVenue(CryptoExchangeVenue, AccountDashboard):
             params.update(
                 algoType="CONDITIONAL",
                 clientAlgoId=client_id,
-                workingType="MARK_PRICE",
+                workingType="CONTRACT_PRICE",
                 type="STOP_MARKET",
                 triggerPrice=self._trigger_price(float(trigger)),
             )

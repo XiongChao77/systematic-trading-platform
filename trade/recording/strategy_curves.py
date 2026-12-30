@@ -17,7 +17,7 @@ from experiment.report_service import (
     materialize_period_report,
 )
 from trade.recording.history import connect
-from trade.recording.history_report import complete_bill_dates, day_stamp, report, strategy_coverage
+from trade.recording.history_report import complete_bill_dates, daily_valuations, day_stamp, report, strategy_coverage
 from trade.runner.identity import validate_strategy_ids
 
 
@@ -29,26 +29,16 @@ def strategy_live_points(db, strategy_id, baseline, settled_day):
     """Read the full strategy series independently of the currently connected account."""
     opening = baseline["initial_balance"]
     launch = datetime.fromisoformat(baseline["start_time"]).astimezone(timezone.utc).date()
+    points = {}
     normalized = {}
-    for day, raw in db.execute(
-        "SELECT day,payload FROM utc_daily_equity WHERE strategy_id=? AND day<=? ORDER BY day",
-        (strategy_id, str(settled_day)),
-    ):
-        snapshot = json.loads(raw)
-        if "nav" in snapshot:
-            normalized[date.fromisoformat(day)] = float(snapshot["nav"])
+    for day, equity, nav in daily_valuations(db, strategy_id, date.min, settled_day + timedelta(days=1)):
+        points[day] = float(equity)
+        if nav is not None:
+            normalized[day] = float(nav)
     first_fill = db.execute(
         "SELECT min(created_ms) FROM archive WHERE strategy_id=? AND stream='fills'",
         (strategy_id,),
     ).fetchone()[0]
-    points = {
-        date.fromisoformat(day): float(json.loads(payload)["equity"])
-        for day, payload in db.execute(
-            """SELECT day, payload FROM utc_daily_equity
-               WHERE strategy_id=? AND day<=? ORDER BY day""",
-            (strategy_id, str(settled_day)),
-        )
-    }
     if first_fill is not None:
         first_trade = datetime.fromtimestamp(first_fill / 1000, timezone.utc).date()
         launch = min(first_trade, min(points, default=first_trade))
